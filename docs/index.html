@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ZEVA Logger</title>
+<style>
+  :root {
+    --bg: #121212; --card: #1e1e1e; --line: #333; --text: #e0e0e0; --muted: #909090;
+    --accent: #2e8df3; --amps: #efe52c; --ok: #4caf50; --warn: #efa22c; --bad: #e5534b;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    padding: calc(env(safe-area-inset-top, 0px) + 12px) 16px calc(env(safe-area-inset-bottom, 0px) + 24px);
+  }
+  main { max-width: 640px; margin: 0 auto; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+  h1 { font-size: 20px; margin: 0; color: #ccc; }
+  h2 { font-size: 14px; margin: 0 0 10px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .pill { font-size: 12px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); white-space: nowrap; }
+  .pill.on { color: var(--ok); border-color: var(--ok); }
+  .pill.busy { color: var(--warn); border-color: var(--warn); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 12px; }
+  .banner { background: #3a2a10; border: 1px solid var(--warn); color: #f3d9a4; border-radius: 10px; padding: 12px 14px; margin-bottom: 12px; }
+  button {
+    font: inherit; font-weight: 600; color: #fff; background: var(--accent); border: 0; border-radius: 8px;
+    padding: 11px 16px; cursor: pointer; min-height: 44px;
+  }
+  button.secondary { background: #333; }
+  button:disabled { opacity: .45; cursor: default; }
+  .row-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 0; }
+  dt { color: var(--muted); }
+  dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+  .big { display: flex; gap: 10px; margin-bottom: 10px; }
+  .big > div { flex: 1; background: #181818; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+  .big .label { font-size: 12px; color: var(--muted); }
+  .big .value { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .v { color: var(--accent); } .i { color: var(--amps); }
+  .cells { display: grid; grid-template-columns: repeat(auto-fill, minmax(62px, 1fr)); gap: 5px; margin-top: 10px; }
+  .cell { background: #181818; border: 1px solid var(--line); border-radius: 5px; padding: 3px 4px; text-align: center; font-size: 11px; color: var(--muted); }
+  .cell b { display: block; font-size: 13px; color: var(--text); font-variant-numeric: tabular-nums; }
+  .cell.min { border-color: var(--bad); } .cell.max { border-color: var(--ok); }
+  .muted { color: var(--muted); font-size: 13px; }
+  progress { width: 100%; height: 10px; margin: 10px 0 4px; accent-color: var(--accent); }
+  pre {
+    background: #181818; border: 1px solid var(--line); border-radius: 8px; padding: 8px; margin: 10px 0 0;
+    font-size: 11px; overflow-x: auto; white-space: pre; max-height: 160px;
+  }
+  #log { font: 11px/1.4 ui-monospace, Menlo, Consolas, monospace; color: var(--muted); max-height: 180px; overflow-y: auto; white-space: pre-wrap; }
+  .err { color: var(--bad); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>ZEVA Logger</h1>
+    <span class="pill" id="connPill">Not connected</span>
+  </header>
+
+  <div class="banner" id="noBluetooth" hidden>
+    This browser can't use Bluetooth. On iPhone, open this page in the <b>Bluefy</b> browser (free on the App Store) — Safari and Chrome on iOS don't support Web Bluetooth.
+  </div>
+
+  <section class="card">
+    <div class="row-buttons">
+      <button id="connectBtn">Connect</button>
+      <button id="disconnectBtn" class="secondary" hidden>Disconnect</button>
+      <button id="setTimeBtn" class="secondary" hidden>Set clock from phone</button>
+    </div>
+    <p class="muted" id="connectHint" style="margin:10px 0 0">Choose <b>ZEVA CAN</b> from the list. The logger's clock is set from this phone automatically on connect.</p>
+  </section>
+
+  <section class="card" id="statusCard" hidden>
+    <h2>Status</h2>
+    <dl>
+      <dt>Firmware</dt><dd id="sFw">–</dd>
+      <dt>Logger clock</dt><dd id="sClock">–</dd>
+      <dt>Logging</dt><dd id="sLog">–</dd>
+      <dt>Data file</dt><dd id="sFile">–</dd>
+      <dt>Already synced to Drive</dt><dd id="sSynced">–</dd>
+      <dt>Storage free</dt><dd id="sFs">–</dd>
+      <dt>Memory free</dt><dd id="sHeap">–</dd>
+      <dt>Up for</dt><dd id="sUp">–</dd>
+    </dl>
+  </section>
+
+  <section class="card" id="liveCard" hidden>
+    <h2>Live</h2>
+    <div class="big">
+      <div><div class="label">Pack voltage</div><div class="value v"><span id="lV">–</span> V</div></div>
+      <div><div class="label">Pack current</div><div class="value i"><span id="lI">–</span> A</div></div>
+    </div>
+    <div class="muted" id="lSummary">Waiting for data…</div>
+    <div class="cells" id="lCells"></div>
+  </section>
+
+  <section class="card" id="dataCard" hidden>
+    <h2>Data file</h2>
+    <div class="row-buttons">
+      <button id="downloadBtn">Download data file</button>
+      <button id="stopBtn" class="secondary" hidden>Stop</button>
+    </div>
+    <div id="dlProgressWrap" hidden>
+      <progress id="dlProgress" max="1" value="0"></progress>
+      <div class="muted" id="dlText"></div>
+    </div>
+    <div id="dlResult" hidden>
+      <p class="muted" id="dlSummary" style="margin:10px 0 0"></p>
+      <pre id="dlPreview"></pre>
+      <div class="row-buttons" style="margin-top:10px">
+        <button id="saveBtn" class="secondary">Save / share CSV</button>
+        <button id="copyBtn" class="secondary">Copy as text</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Log</h2>
+    <div id="log"></div>
+  </section>
+</main>
+
+<script>
+'use strict';
+
+// --- Protocol (see README "Bluetooth (BLE) interface") ---
+const SERVICE_UUID = 'e7a10000-3c5b-4f8e-9d21-6b0f2a9c4d17';
+const chrUuid = n => `e7a1000${n}-3c5b-4f8e-9d21-6b0f2a9c4d17`;
+const STREAM_ABORTED = 0xFFFFFFFF;
+const STATUS_POLL_MS = 2000;
+
+const $ = id => document.getElementById(id);
+let device = null;
+let ch = {};                 // status, control, data, live
+let statusTimer = null;
+let lastStatus = null;
+let download = null;         // in-progress or finished download
+
+// --- Helpers ---
+function log(msg, isError) {
+  const line = document.createElement('div');
+  if (isError) line.className = 'err';
+  line.textContent = `${new Date().toLocaleTimeString([], { hour12: false })}  ${msg}`;
+  const box = $('log');
+  box.prepend(line);
+  while (box.childNodes.length > 200) box.lastChild.remove();
+}
+
+function fmtBytes(n) {
+  if (n == null) return '–';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(2)} MB`;
+}
+
+function fmtDuration(s) {
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  if (d) return `${d}d ${h}h`;
+  if (h) return `${h}h ${m}m`;
+  return `${m}m ${s % 60}s`;
+}
+
+// Copies a notification's bytes straight away (the browser may reuse the buffer)
+function bytesOf(dataView) {
+  return new Uint8Array(dataView.buffer.slice(dataView.byteOffset, dataView.byteOffset + dataView.byteLength));
+}
+
+// Web Bluetooth allows one GATT operation at a time; queue them.
+let gattQueue = Promise.resolve();
+function gatt(op) {
+  const p = gattQueue.then(op);
+  gattQueue = p.catch(() => {});
+  return p;
+}
+
+function sendCommand(text) {
+  const data = new TextEncoder().encode(text);
+  return gatt(() => ch.control.writeValueWithResponse
+    ? ch.control.writeValueWithResponse(data)
+    : ch.control.writeValue(data));
+}
+
+// --- Connection ---
+async function connect() {
+  try {
+    if (!device) {
+      device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE_UUID] }] });
+      device.addEventListener('gattserverdisconnected', onDisconnected);
+    }
+    setConn('busy', 'Connecting…');
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE_UUID);
+    ch.status = await service.getCharacteristic(chrUuid(1));
+    ch.control = await service.getCharacteristic(chrUuid(2));
+    ch.data = await service.getCharacteristic(chrUuid(3));
+    ch.live = await service.getCharacteristic(chrUuid(4));
+
+    ch.data.addEventListener('characteristicvaluechanged', onDataPacket);
+    ch.live.addEventListener('characteristicvaluechanged', onLivePacket);
+    await gatt(() => ch.data.startNotifications());
+    await gatt(() => ch.live.startNotifications());
+
+    setConn('on', 'Connected');
+    log(`Connected to ${device.name || 'logger'}.`);
+    await setClock();
+    await readStatus();
+    statusTimer = setInterval(readStatus, STATUS_POLL_MS);
+  } catch (e) {
+    if (e && e.name === 'NotFoundError') {
+      log('No device chosen.');
+    } else {
+      log(`Connect failed: ${e && e.message ? e.message : e}`, true);
+    }
+    setConn(device && device.gatt.connected ? 'on' : 'off');
+  }
+}
+
+function disconnect() {
+  if (device && device.gatt.connected) device.gatt.disconnect();
+}
+
+function onDisconnected() {
+  clearInterval(statusTimer);
+  statusTimer = null;
+  gattQueue = Promise.resolve();
+  if (download && !download.done) finishDownload('Disconnected before the download finished.');
+  setConn('off');
+  log('Disconnected.');
+}
+
+function setConn(state, label) {
+  const pill = $('connPill');
+  pill.className = 'pill' + (state === 'on' ? ' on' : state === 'busy' ? ' busy' : '');
+  pill.textContent = label || (state === 'on' ? 'Connected' : 'Not connected');
+  const on = state === 'on';
+  $('connectBtn').hidden = on;
+  $('connectBtn').disabled = state === 'busy';
+  $('connectBtn').textContent = device ? 'Reconnect' : 'Connect';
+  $('disconnectBtn').hidden = !on;
+  $('setTimeBtn').hidden = !on;
+  $('connectHint').hidden = on;
+  for (const id of ['statusCard', 'liveCard', 'dataCard']) $(id).hidden = !on && !(id === 'dataCard' && download && download.done);
+  $('downloadBtn').disabled = !on || (download && !download.done);
+}
+
+// --- Clock ---
+async function setClock() {
+  const now = Math.floor(Date.now() / 1000);
+  await sendCommand(`time ${now}`);
+  log('Logger clock set from this phone.');
+}
+
+// --- Status ---
+async function readStatus() {
+  try {
+    const value = await gatt(() => ch.status.readValue());
+    const s = JSON.parse(new TextDecoder().decode(bytesOf(value)));
+    lastStatus = s;
+    showStatus(s);
+  } catch (e) {
+    if (device && device.gatt.connected) log(`Status read failed: ${e && e.message ? e.message : e}`, true);
+  }
+}
+
+function showStatus(s) {
+  $('sFw').textContent = `v${s.fw} · ${s.ota}`;
+  if (s.time) {
+    const drift = Math.round(s.now - Date.now() / 1000);
+    const when = new Date(s.now * 1000).toLocaleString([], { hour12: false });
+    $('sClock').textContent = Math.abs(drift) <= 2 ? `${when}` : `${when} (${drift > 0 ? '+' : ''}${drift}s vs phone)`;
+  } else {
+    $('sClock').textContent = 'Not set';
+  }
+  $('sLog').textContent = s.log ? 'On (file open)'
+    : s.time ? 'Ready (starts with the next row)' : 'Off until the clock is set';
+  $('sFile').textContent = s.file ? fmtBytes(s.file) : 'Empty / none';
+  $('sSynced').textContent = fmtBytes(s.synced);
+  $('sFs').textContent = fmtBytes(s.fsFree);
+  $('sHeap').textContent = `${Math.round(s.heap / 1024)} KB (lowest ${Math.round(s.minHeap / 1024)} KB)`;
+  $('sUp').textContent = fmtDuration(s.up);
+}
+
+// --- Live data ---
+let liveFrame = null;
+
+function onLivePacket(event) {
+  const b = bytesOf(event.target.value);
+  if (b.length < 3) return;
+  const frameNo = b[0], part = b[1], parts = b[2];
+  if (!liveFrame || liveFrame.frameNo !== frameNo) liveFrame = { frameNo, parts, chunks: [] };
+  liveFrame.chunks[part] = b.slice(3);
+  if (liveFrame.chunks.filter(Boolean).length < parts) return;
+
+  const total = liveFrame.chunks.reduce((n, c) => n + c.length, 0);
+  const buf = new Uint8Array(total);
+  let pos = 0;
+  for (const c of liveFrame.chunks) { buf.set(c, pos); pos += c.length; }
+  liveFrame = null;
+  if (total < 8) return;
+
+  const dv = new DataView(buf.buffer);
+  const packV = dv.getUint16(0, true) / 10;
+  const packI = dv.getInt32(2, true) / 1000;
+  const n = Math.min(dv.getUint16(6, true), (total - 8) / 2);
+  const cells = [];
+  for (let i = 0; i < n; i++) cells.push(dv.getUint16(8 + i * 2, true) / 1000);
+  showLive(packV, packI, cells);
+}
+
+function showLive(packV, packI, cells) {
+  $('lV').textContent = packV.toFixed(1);
+  $('lI').textContent = packI.toFixed(1);
+  const grid = $('lCells');
+  if (!cells.length) {
+    $('lSummary').textContent = 'No cell data (no CAN bus connected?)';
+    grid.textContent = '';
+    return;
+  }
+  const min = Math.min(...cells), max = Math.max(...cells);
+  const avg = cells.reduce((a, c) => a + c, 0) / cells.length;
+  $('lSummary').textContent =
+    `${cells.length} cells · min ${min.toFixed(3)} V · max ${max.toFixed(3)} V · spread ${((max - min) * 1000).toFixed(0)} mV · avg ${avg.toFixed(3)} V`;
+  if (grid.children.length !== cells.length) {
+    grid.textContent = '';
+    cells.forEach((_, i) => {
+      const d = document.createElement('div');
+      d.className = 'cell';
+      d.innerHTML = `C${i + 1}<b>–</b>`;
+      grid.appendChild(d);
+    });
+  }
+  const minIdx = cells.indexOf(min), maxIdx = cells.indexOf(max);
+  cells.forEach((v, i) => {
+    const d = grid.children[i];
+    d.lastChild.textContent = v.toFixed(3);
+    d.className = 'cell' + (i === minIdx ? ' min' : i === maxIdx ? ' max' : '');
+  });
+}
+
+// --- Data file download ---
+async function startDownload() {
+  download = {
+    chunks: [], next: 0, gaps: 0, done: false, error: null,
+    expected: lastStatus ? lastStatus.file : 0,
+    startedAt: performance.now(), text: '',
+  };
+  $('dlResult').hidden = true;
+  $('dlProgressWrap').hidden = false;
+  $('downloadBtn').disabled = true;
+  $('stopBtn').hidden = false;
+  updateProgress();
+  log('Download requested.');
+  try {
+    await sendCommand('get 0');
+  } catch (e) {
+    finishDownload(`Couldn't start: ${e && e.message ? e.message : e}`);
+  }
+}
+
+async function stopDownload() {
+  if (!download || download.done) return;
+  try { await sendCommand('stop'); } catch (e) { /* finishing anyway */ }
+  finishDownload('Stopped.');
+}
+
+function onDataPacket(event) {
+  if (!download || download.done) return;
+  const b = bytesOf(event.target.value);
+  if (b.length < 4) return;
+  const offset = new DataView(b.buffer).getUint32(0, true);
+  if (offset === STREAM_ABORTED) {
+    finishDownload('The logger stopped the transfer (a home sync may have started). Try again.');
+    return;
+  }
+  const payload = b.slice(4);
+  if (payload.length === 0) {
+    if (offset !== download.next) download.gaps++;
+    finishDownload(null, offset);
+    return;
+  }
+  if (offset !== download.next) {
+    download.gaps++;
+    log(`Out of sequence: expected byte ${download.next}, got ${offset}.`, true);
+  }
+  download.chunks.push(payload);
+  download.next = offset + payload.length;
+  if (!download.progressQueued) {
+    download.progressQueued = true;
+    requestAnimationFrame(() => { download.progressQueued = false; updateProgress(); });
+  }
+}
+
+function updateProgress() {
+  if (!download) return;
+  const total = Math.max(download.expected || 0, download.next);
+  const secs = (performance.now() - download.startedAt) / 1000;
+  const rate = secs > 0.5 ? download.next / secs : 0;
+  $('dlProgress').max = total || 1;
+  $('dlProgress').value = download.next;
+  $('dlText').textContent = `${fmtBytes(download.next)} of ${total ? fmtBytes(total) : '?'}`
+    + (rate ? ` · ${fmtBytes(Math.round(rate))}/s` : '');
+}
+
+function finishDownload(error, endOffset) {
+  if (!download) return;
+  download.done = true;
+  download.error = error;
+  $('stopBtn').hidden = true;
+  $('downloadBtn').disabled = !(device && device.gatt.connected);
+  updateProgress();
+
+  if (error) {
+    log(error, true);
+    $('dlText').textContent += ` · ${error}`;
+    return;
+  }
+  const size = download.chunks.reduce((n, c) => n + c.length, 0);
+  const all = new Uint8Array(size);
+  let pos = 0;
+  for (const c of download.chunks) { all.set(c, pos); pos += c.length; }
+  download.bytes = all;
+  download.text = new TextDecoder().decode(all);
+
+  const secs = (performance.now() - download.startedAt) / 1000;
+  const lines = download.text.split('\n').filter(l => l.trim());
+  const rows = Math.max(0, lines.length - (lines[0] && lines[0].startsWith('timestamp') ? 1 : 0));
+  const sizeOk = endOffset === size;
+  log(`Download complete: ${fmtBytes(size)} in ${secs.toFixed(1)} s, ${rows} data rows`
+    + (download.gaps ? `, ${download.gaps} gap(s)` : '') + (sizeOk ? '.' : ` (logger said ${endOffset} bytes).`),
+    !sizeOk || download.gaps > 0);
+
+  $('dlSummary').textContent = size === 0
+    ? 'The logger has no data file right now (nothing logged since the last sync).'
+    : `${fmtBytes(size)} · ${rows} data row${rows === 1 ? '' : 's'} · ${secs.toFixed(1)} s`
+      + (sizeOk && !download.gaps ? ' · complete' : ' · incomplete, check the log');
+  $('dlPreview').textContent = lines.slice(0, 6).map(l => l.length > 160 ? l.slice(0, 160) + '…' : l).join('\n')
+    + (lines.length > 6 ? `\n… ${lines.length - 6} more line(s)` : '');
+  $('dlPreview').hidden = size === 0;
+  $('saveBtn').disabled = size === 0;
+  $('copyBtn').disabled = size === 0;
+  $('dlResult').hidden = false;
+}
+
+async function saveCsv() {
+  if (!download || !download.bytes) return;
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
+  const name = `zeva-${stamp}.csv`;
+  const file = new File([download.bytes], name, { type: 'text/csv' });
+  try {
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      await navigator.share({ files: [file], title: name });
+      return;
+    }
+  } catch (e) {
+    if (e && e.name === 'AbortError') return; // share sheet dismissed
+    log(`Share failed (${e && e.message ? e.message : e}); trying a download instead.`, true);
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+async function copyCsv() {
+  if (!download || !download.text) return;
+  try {
+    await navigator.clipboard.writeText(download.text);
+    log('CSV copied to the clipboard.');
+  } catch (e) {
+    log(`Copy failed: ${e && e.message ? e.message : e}`, true);
+  }
+}
+
+// --- Wire up ---
+$('connectBtn').addEventListener('click', connect);
+$('disconnectBtn').addEventListener('click', disconnect);
+$('setTimeBtn').addEventListener('click', () => setClock().then(readStatus).catch(e => log(`Set clock failed: ${e.message || e}`, true)));
+$('downloadBtn').addEventListener('click', startDownload);
+$('stopBtn').addEventListener('click', stopDownload);
+$('saveBtn').addEventListener('click', saveCsv);
+$('copyBtn').addEventListener('click', copyCsv);
+
+if (!navigator.bluetooth) {
+  $('noBluetooth').hidden = false;
+  $('connectBtn').disabled = true;
+}
+setConn('off');
+document.body.dataset.ready = '1';
+</script>
+</body>
+</html>

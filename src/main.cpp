@@ -8,6 +8,8 @@
 #include <ElegantOTA.h>
 #include <esp_ota_ops.h>
 #include <esp_timer.h>
+#include <sys/time.h>
+#include <NimBLEDevice.h>
 
 #include "secrets.h"
 #include "chartjs_gz.h"
@@ -15,7 +17,7 @@
 // --- FIRMWARE VERSION ---
 // Bump on every OTA so the dashboard shows which image is actually running.
 // The build timestamp distinguishes rebuilds even if the version isn't bumped.
-static const char *FW_VERSION = "4";
+static const char *FW_VERSION = "5";
 static const char *FW_BUILD = __DATE__ " " __TIME__;
 
 // --- NETWORK CREDENTIAL MANAGEMENT ---
@@ -25,8 +27,12 @@ const char* home_password = SECRET_HOME_PASSWORD;
 
 // --- TIMEZONE CONFIGURATION ---
 const char* ntpServer = "pool.ntp.org";
-const long  gmtOffset_sec = 10 * 3600;     // UTC +10 hours (AEST)
-const int   daylightOffset_sec = 3600;     // 1 hour daylight savings shift
+// POSIX TZ string for NSW/VIC/ACT/TAS: AEST (UTC+10), AEDT (UTC+11) from the
+// first Sunday in October to the first Sunday in April. Applied at boot so
+// local timestamps are right whichever way the clock gets set (NTP or phone).
+// (The old configTime(10h, 3600) form produced "UTC-10DST", which newlib
+// expands with *US* DST dates — so timestamps were an hour off most of the year.)
+static const char *TIMEZONE = "AEST-10AEDT,M10.1.0,M4.1.0/3";
 static const int NTP_SYNC_MAX_ATTEMPTS = 3;
 static const uint32_t NTP_SYNC_TIMEOUT_MS = 4000; // 1000ms was too short for a real DNS lookup + UDP round trip
 // WiFi is busiest right after association (DHCP, ARP) in its own background
@@ -105,7 +111,8 @@ const char index_html[] PROGMEM = R"rawliteral(
                 const stateClass = s.otaState === 'valid' ? 'fw-valid'
                     : (s.otaState === 'pending-verify' ? 'fw-pending' : '');
                 el.innerHTML = `Firmware v${s.version} (built ${s.build}) &middot; ${s.partition} &middot; `
-                    + `<span class="${stateClass}">${s.otaState}</span> &middot; up ${s.uptimeS}s`;
+                    + `<span class="${stateClass}">${s.otaState}</span> &middot; up ${s.uptimeS}s`
+                    + `<br>Heap ${Math.round(s.heap / 1024)} KB free (lowest ${Math.round(s.minHeap / 1024)} KB) &middot; BLE ${s.ble}`;
             }).catch(() => {});
         }
         refreshFwStatus();
@@ -664,9 +671,12 @@ static bool openDataFile(int totalCellCount) {
 // placeholder header, that file so far contains nothing but that one header
 // line (data rows only start once real CAN current is flowing) — safe to
 // discard and recreate with the header it should have had all along.
+static void bleAbortTransfer(); // BLE section below
+
 static void trimDataFileHeaderIfNeeded(int totalCellCount) {
 	if (!dataFileNeedsHeaderTrim) return;
 	dataFileNeedsHeaderTrim = false;
+	bleAbortTransfer(); // the file is about to be deleted and recreated
 	if (logFile) logFile.close();
 	LittleFS.remove(DATA_FILE_PATH);
 	logFile = LittleFS.open(DATA_FILE_PATH, FILE_APPEND);
@@ -788,7 +798,7 @@ static bool syncTimeFromNTP() {
 		DebugLog.printf("Syncing calendar time from internet NTP (attempt %d/%d)...\n", attempt, NTP_SYNC_MAX_ATTEMPTS);
 		// Re-issued each attempt, not just re-waited on: a single lost NTP
 		// packet would otherwise leave nothing to retry within the timeout.
-		configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+		configTzTime(TIMEZONE, ntpServer);
 
 		struct tm timeinfo;
 		if (getLocalTime(&timeinfo, NTP_SYNC_TIMEOUT_MS)) {
@@ -804,10 +814,403 @@ static bool syncTimeFromNTP() {
 	return false;
 }
 
+// Opens (or resumes appending to) the data file once the clock is known —
+// at boot after NTP, or later when the phone sets the time over BLE. A
+// brand-new file gets a placeholder-width header so it exists immediately
+// (useful for bench testing without real CAN data); the header gets trimmed
+// to the real cell count on the first CAN row actually logged (see
+// trimDataFileHeaderIfNeeded()) — only when this call is the one creating
+// the file fresh, not when resuming an existing one that already has a
+// meaningful header.
+static void enableDataLogging() {
+	if (!fsMounted) return;
+	bool wasNewFile = !LittleFS.exists(DATA_FILE_PATH);
+	if (openDataFile(MAX_TOTAL_CELL_COUNT)) {
+		if (wasNewFile) {
+			dataFileNeedsHeaderTrim = true;
+		}
+		DebugLog.printf("Logging enabled: %s\n", DATA_FILE_PATH);
+		logFile.flush();
+	} else {
+		DebugLog.println("Failed to open data file for writing.");
+	}
+}
+
+// --- BLE INTERFACE (phase 1) ---
+// Lets a phone page (Web Bluetooth, e.g. the Bluefy browser on iPhone) talk
+// to the logger directly, with no WiFi involved. Phase 1 adds this alongside
+// the existing AP / OTA / home sync without changing them, and nothing here
+// deletes data or moves the sync offset (that will need BLE pairing first).
+//
+// One custom service, four characteristics:
+//   Status  (read)    compact JSON snapshot, refreshed every second
+//   Control (write)   UTF-8 text commands:
+//                       "time <unix seconds, UTC>"  set the clock (starts logging)
+//                       "get <byte offset>"         stream /data.csv from that offset
+//                       "stop"                      cancel a stream
+//   Data    (notify)  file stream packets: [u32 offset][bytes...]. A packet
+//                     with no bytes and offset == file size marks the end;
+//                     offset 0xFFFFFFFF means the stream was aborted.
+//   Live    (notify)  one pack snapshot per second, split across packets:
+//                     [u8 frame#][u8 part][u8 part count] + a slice of
+//                     [u16 packV in 0.1 V][i32 packI in mA][u16 n][n x u16 cell mV]
+// All multi-byte values are little-endian. Text commands make it easy to
+// poke at with a generic BLE app (e.g. nRF Connect) before the page exists.
+//
+// BLE callbacks run in the NimBLE host task, so they only flag events and
+// queue commands; all file access and sending happens in loop() via
+// bleLoop(), never concurrently with logging or the home sync.
+static const char *BLE_DEVICE_NAME = "ZEVA CAN";
+#define BLE_SERVICE_UUID "e7a10000-3c5b-4f8e-9d21-6b0f2a9c4d17"
+#define BLE_STATUS_UUID  "e7a10001-3c5b-4f8e-9d21-6b0f2a9c4d17"
+#define BLE_CONTROL_UUID "e7a10002-3c5b-4f8e-9d21-6b0f2a9c4d17"
+#define BLE_DATA_UUID    "e7a10003-3c5b-4f8e-9d21-6b0f2a9c4d17"
+#define BLE_LIVE_UUID    "e7a10004-3c5b-4f8e-9d21-6b0f2a9c4d17"
+
+static const uint32_t BLE_STATUS_INTERVAL_MS = 1000;
+static const uint32_t BLE_LIVE_INTERVAL_MS = 1000;
+// Bounds the time each loop() spends on BLE, so CAN reception keeps up.
+static const int BLE_MAX_PACKETS_PER_LOOP = 4;
+// Leave some NimBLE buffers free for the stack's own traffic; when fewer
+// are free the stream just waits for the next loop (natural flow control).
+static const int BLE_MIN_FREE_MBUFS = 4;
+// Largest value sent per notification: fits one link-layer packet with
+// data length extension (251 - 4 L2CAP - 3 ATT).
+static const uint16_t BLE_MAX_VALUE_LEN = 244;
+static const uint32_t BLE_STREAM_ABORTED = 0xFFFFFFFF;
+static const size_t BLE_COMMAND_MAX = 64;
+
+static NimBLECharacteristic *bleStatusChr = nullptr;
+static NimBLECharacteristic *bleDataChr = nullptr;
+static NimBLECharacteristic *bleLiveChr = nullptr;
+static QueueHandle_t bleCommandQueue = nullptr;
+static bool bleReady = false;
+
+// Written by the NimBLE task, read by loop()
+static volatile bool bleConnected = false;
+static volatile uint16_t bleConnHandle = 0;
+static volatile uint16_t blePeerMtu = 23;
+static volatile bool bleLiveSubscribed = false;
+static volatile bool bleConnectEvent = false;
+static volatile bool bleDisconnectEvent = false;
+
+class BleServerCallbacks : public NimBLEServerCallbacks {
+	void onConnect(NimBLEServer *server, ble_gap_conn_desc *desc) override {
+		bleConnHandle = desc->conn_handle;
+		blePeerMtu = 23;
+		bleLiveSubscribed = false;
+		bleConnected = true;
+		bleConnectEvent = true;
+		// Ask for a 15-30 ms connection interval (iOS's fastest) for throughput
+		server->updateConnParams(desc->conn_handle, 12, 24, 0, 400);
+	}
+	void onDisconnect(NimBLEServer *server, ble_gap_conn_desc *desc) override {
+		bleConnected = false;
+		bleLiveSubscribed = false;
+		bleDisconnectEvent = true;
+		// NimBLEServer restarts advertising on disconnect by default
+	}
+	void onMTUChange(uint16_t mtu, ble_gap_conn_desc *desc) override {
+		blePeerMtu = mtu;
+	}
+};
+
+class BleControlCallbacks : public NimBLECharacteristicCallbacks {
+	void onWrite(NimBLECharacteristic *chr, ble_gap_conn_desc *desc) override {
+		NimBLEAttValue value = chr->getValue();
+		char cmd[BLE_COMMAND_MAX] = {0};
+		size_t n = value.length() < BLE_COMMAND_MAX - 1 ? value.length() : BLE_COMMAND_MAX - 1;
+		memcpy(cmd, value.data(), n);
+		xQueueSend(bleCommandQueue, cmd, 0); // dropped if loop() is backed up
+	}
+};
+
+class BleLiveCallbacks : public NimBLECharacteristicCallbacks {
+	void onSubscribe(NimBLECharacteristic *chr, ble_gap_conn_desc *desc, uint16_t subValue) override {
+		bleLiveSubscribed = (subValue & 0x0001) != 0;
+	}
+};
+
+static uint16_t bleMaxValueLen() {
+	uint16_t mtuValue = blePeerMtu > 3 ? blePeerMtu - 3 : 20;
+	return mtuValue < BLE_MAX_VALUE_LEN ? mtuValue : BLE_MAX_VALUE_LEN;
+}
+
+// Returns false if it couldn't be sent right now (no connection, or the
+// stack is out of buffers) — the caller decides whether to retry.
+static bool bleNotify(NimBLECharacteristic *chr, const uint8_t *buf, uint16_t len) {
+	if (!bleConnected || !chr) return false;
+	if (os_msys_num_free() < BLE_MIN_FREE_MBUFS) return false;
+	struct os_mbuf *om = ble_hs_mbuf_from_flat(buf, len);
+	if (!om) return false;
+	// Consumes om whether or not it succeeds
+	return ble_gattc_notify_custom(bleConnHandle, chr->getHandle(), om) == 0;
+}
+
+static void putLE16(uint8_t *p, uint16_t v) { p[0] = v & 0xFF; p[1] = v >> 8; }
+static void putLE32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = (v >> (8 * i)) & 0xFF; }
+
+// --- File stream state (loop() only) ---
+static struct {
+	bool active;
+	bool abortPending; // tell the phone a stream it asked for was cut short
+	File file;
+	size_t next;       // next file offset to send
+	size_t end;        // file size when the stream started
+	uint8_t buf[2048]; // read-ahead, so each packet isn't its own flash read
+	size_t bufStart;
+	size_t bufLen;
+} bleXfer;
+
+static void bleAbortTransfer() {
+	if (!bleXfer.active) return;
+	if (bleXfer.file) bleXfer.file.close();
+	bleXfer.active = false;
+	bleXfer.abortPending = bleConnected;
+	DebugLog.printf("[BLE] File stream aborted at offset %u.\n", (unsigned)bleXfer.next);
+}
+
+static void bleStartTransfer(size_t offset) {
+	bleAbortTransfer();
+	bleXfer.abortPending = false;
+	bleXfer.next = 0;
+	bleXfer.end = 0;
+	bleXfer.bufStart = 0;
+	bleXfer.bufLen = 0;
+
+	if (fsMounted && LittleFS.exists(DATA_FILE_PATH)) {
+		if (logFile) logFile.flush(); // so the snapshot includes every row so far
+		bleXfer.file = LittleFS.open(DATA_FILE_PATH, FILE_READ);
+		if (!bleXfer.file) {
+			DebugLog.println("[BLE] Couldn't open data file for streaming.");
+			bleXfer.abortPending = true;
+			return;
+		}
+		// Rows appended after this point aren't included; the phone can
+		// ask again from where this stream ends.
+		bleXfer.end = bleXfer.file.size();
+	}
+	bleXfer.next = offset < bleXfer.end ? offset : bleXfer.end;
+	if (bleXfer.file) bleXfer.file.seek(bleXfer.next);
+	bleXfer.active = true; // a missing file streams as an empty one: just the end marker
+	DebugLog.printf("[BLE] Streaming data file from %u to %u.\n", (unsigned)bleXfer.next, (unsigned)bleXfer.end);
+}
+
+static void bleTransferStep() {
+	uint8_t pkt[BLE_MAX_VALUE_LEN];
+
+	if (bleXfer.abortPending) {
+		putLE32(pkt, BLE_STREAM_ABORTED);
+		if (bleNotify(bleDataChr, pkt, 4)) bleXfer.abortPending = false;
+		return;
+	}
+	if (!bleXfer.active) return;
+
+	const uint16_t maxPayload = bleMaxValueLen() - 4;
+	for (int sent = 0; sent < BLE_MAX_PACKETS_PER_LOOP; ++sent) {
+		if (bleXfer.next >= bleXfer.end) {
+			putLE32(pkt, (uint32_t)bleXfer.end); // end marker
+			if (!bleNotify(bleDataChr, pkt, 4)) return; // retry next loop
+			if (bleXfer.file) bleXfer.file.close();
+			bleXfer.active = false;
+			DebugLog.printf("[BLE] File stream complete (%u bytes).\n", (unsigned)bleXfer.end);
+			return;
+		}
+
+		// Refill the read-ahead buffer when `next` has run past it
+		if (bleXfer.next >= bleXfer.bufStart + bleXfer.bufLen) {
+			size_t want = bleXfer.end - bleXfer.next;
+			if (want > sizeof(bleXfer.buf)) want = sizeof(bleXfer.buf);
+			size_t got = bleXfer.file.read(bleXfer.buf, want);
+			if (got == 0) {
+				DebugLog.println("[BLE] Data file read failed.");
+				bleAbortTransfer();
+				return;
+			}
+			bleXfer.bufStart = bleXfer.next;
+			bleXfer.bufLen = got;
+		}
+
+		size_t inBuf = bleXfer.bufStart + bleXfer.bufLen - bleXfer.next;
+		uint16_t n = inBuf < maxPayload ? (uint16_t)inBuf : maxPayload;
+		putLE32(pkt, (uint32_t)bleXfer.next);
+		memcpy(pkt + 4, bleXfer.buf + (bleXfer.next - bleXfer.bufStart), n);
+		if (!bleNotify(bleDataChr, pkt, 4 + n)) return; // same offset again next loop
+		bleXfer.next += n;
+	}
+}
+
+static void bleSendLive() {
+	static uint8_t frame[2 + 4 + 2 + 2 * MAX_TOTAL_CELL_COUNT];
+	static uint8_t frameNo = 0;
+
+	putLE16(frame, (uint16_t)packVoltage);
+	putLE32(frame + 2, (uint32_t)(int32_t)packCurrent);
+	size_t len = 8;
+	uint16_t cellCount = 0;
+	for (int m = 0; m < MAX_BMS_MODULES; ++m) {
+		uint8_t used = getModuleCellCount(m);
+		for (int c = 0; c < used && cellCount < MAX_TOTAL_CELL_COUNT; ++c) {
+			putLE16(frame + len, bmsModules[m].volts[c]);
+			len += 2;
+			cellCount++;
+		}
+	}
+	putLE16(frame + 6, cellCount);
+
+	// Lossy by design: if any part can't go out, drop the frame — the next
+	// one is only a second away.
+	const uint16_t slice = bleMaxValueLen() - 3;
+	uint8_t parts = (uint8_t)((len + slice - 1) / slice);
+	uint8_t pkt[BLE_MAX_VALUE_LEN];
+	for (uint8_t p = 0; p < parts; ++p) {
+		size_t start = (size_t)p * slice;
+		uint16_t n = (len - start) < slice ? (uint16_t)(len - start) : slice;
+		pkt[0] = frameNo;
+		pkt[1] = p;
+		pkt[2] = parts;
+		memcpy(pkt + 3, frame + start, n);
+		if (!bleNotify(bleLiveChr, pkt, 3 + n)) break;
+	}
+	frameNo++;
+}
+
+static void bleUpdateStatus() {
+	size_t fileSize = 0;
+	if (logFile) {
+		fileSize = logFile.size();
+	} else if (fsMounted && LittleFS.exists(DATA_FILE_PATH)) {
+		File f = LittleFS.open(DATA_FILE_PATH, FILE_READ);
+		if (f) {
+			fileSize = f.size();
+			f.close();
+		}
+	}
+	size_t fsFree = fsMounted ? LittleFS.totalBytes() - LittleFS.usedBytes() : 0;
+
+	char json[256];
+	int len = snprintf(json, sizeof(json),
+		"{\"fw\":\"%s\",\"ota\":\"%s\",\"time\":%s,\"now\":%ld,\"log\":%s,"
+		"\"file\":%u,\"synced\":%u,\"fsFree\":%u,\"heap\":%u,\"minHeap\":%u,"
+		"\"up\":%lu,\"xfer\":%s}",
+		FW_VERSION, otaRunningStateName(), timeSynced ? "true" : "false",
+		(long)time(nullptr), logFile ? "true" : "false",
+		(unsigned)fileSize, (unsigned)readSyncOffset(), (unsigned)fsFree,
+		(unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
+		(unsigned long)(millis() / 1000), bleXfer.active ? "true" : "false");
+	if (len > 0 && len < (int)sizeof(json)) {
+		bleStatusChr->setValue((uint8_t *)json, (size_t)len);
+	}
+}
+
+static void bleHandleCommand(const char *cmd) {
+	if (strncmp(cmd, "time ", 5) == 0) {
+		long long epoch = atoll(cmd + 5);
+		if (epoch < 1700000000LL) { // before Nov 2023: not a real clock
+			DebugLog.printf("[BLE] Ignored implausible time: %s\n", cmd + 5);
+			return;
+		}
+		struct timeval tv = { (time_t)epoch, 0 };
+		settimeofday(&tv, nullptr);
+		bool wasSynced = timeSynced;
+		timeSynced = true;
+		DebugLog.printf("[BLE] Clock set from phone (%lld).\n", epoch);
+		if (!wasSynced) {
+			enableDataLogging();
+		}
+	} else if (strncmp(cmd, "get ", 4) == 0) {
+		long long offset = atoll(cmd + 4);
+		bleStartTransfer(offset > 0 ? (size_t)offset : 0);
+	} else if (strcmp(cmd, "stop") == 0) {
+		bleAbortTransfer();
+		bleXfer.abortPending = false; // the phone asked; no need to tell it
+	} else {
+		DebugLog.printf("[BLE] Unknown command: %s\n", cmd);
+	}
+}
+
+// Call at the end of setup(), after the access point is up. A failure here
+// only loses BLE; the AP, dashboard and OTA carry on regardless.
+static void bleBegin() {
+	bleCommandQueue = xQueueCreate(4, BLE_COMMAND_MAX);
+	if (!bleCommandQueue) {
+		DebugLog.println("[BLE] Couldn't create command queue; BLE disabled.");
+		return;
+	}
+
+	NimBLEDevice::init(BLE_DEVICE_NAME);
+	NimBLEDevice::setMTU(BLE_MAX_VALUE_LEN + 3);
+
+	NimBLEServer *server = NimBLEDevice::createServer();
+	server->setCallbacks(new BleServerCallbacks());
+
+	NimBLEService *service = server->createService(BLE_SERVICE_UUID);
+	bleStatusChr = service->createCharacteristic(BLE_STATUS_UUID, NIMBLE_PROPERTY::READ);
+	NimBLECharacteristic *control = service->createCharacteristic(BLE_CONTROL_UUID,
+		NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+	control->setCallbacks(new BleControlCallbacks());
+	bleDataChr = service->createCharacteristic(BLE_DATA_UUID, NIMBLE_PROPERTY::NOTIFY);
+	bleLiveChr = service->createCharacteristic(BLE_LIVE_UUID, NIMBLE_PROPERTY::NOTIFY);
+	bleLiveChr->setCallbacks(new BleLiveCallbacks());
+	service->start();
+
+	NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+	adv->addServiceUUID(BLE_SERVICE_UUID);
+	adv->setScanResponse(true); // device name goes in the scan response
+	bool advertising = adv->start();
+
+	bleReady = true;
+	bleUpdateStatus();
+	DebugLog.printf("[BLE] \"%s\" %s. Free heap now %u (largest block %u).\n",
+		BLE_DEVICE_NAME, advertising ? "advertising" : "failed to start advertising",
+		(unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+}
+
+// Call every loop().
+static void bleLoop() {
+	if (!bleReady) return;
+
+	if (bleConnectEvent) {
+		bleConnectEvent = false;
+		DebugLog.println("[BLE] Phone connected.");
+	}
+	if (bleDisconnectEvent) {
+		bleDisconnectEvent = false;
+		bleAbortTransfer();
+		bleXfer.abortPending = false; // nobody to tell
+		DebugLog.println("[BLE] Phone disconnected.");
+	}
+
+	char cmd[BLE_COMMAND_MAX];
+	while (xQueueReceive(bleCommandQueue, cmd, 0) == pdTRUE) {
+		bleHandleCommand(cmd);
+	}
+
+	static uint32_t lastStatusMs = 0;
+	if (millis() - lastStatusMs >= BLE_STATUS_INTERVAL_MS) {
+		lastStatusMs = millis();
+		bleUpdateStatus();
+	}
+
+	if (!bleConnected) return;
+
+	bleTransferStep();
+
+	static uint32_t lastLiveMs = 0;
+	if (bleLiveSubscribed && millis() - lastLiveMs >= BLE_LIVE_INTERVAL_MS) {
+		lastLiveMs = millis();
+		bleSendLive();
+	}
+}
+
 void setup() {
 	Serial.begin(115200);
 	delay(1000);
 	otaSafetyBegin(); // before anything that could hang, so the rollback deadline covers it
+
+	// Local time rules apply however the clock ends up being set (NTP or phone)
+	setenv("TZ", TIMEZONE, 1);
+	tzset();
 
 	// Mount flash storage and the debug log first, before any WiFi activity,
 	// so the boot/connectivity sequence below gets captured to /log.txt even
@@ -859,6 +1262,8 @@ void setup() {
 	// 2. Mount local system web routes
 	server.on("/", HTTP_GET, [](){
 		otaNoteClientSeen();
+		// Never cache: after an OTA the browser must fetch the new page
+		server.sendHeader("Cache-Control", "no-store");
 		server.send_P(200, "text/html", index_html);
 	});
 
@@ -871,7 +1276,10 @@ void setup() {
 		json += "\"build\":\"" + String(FW_BUILD) + "\",";
 		json += "\"partition\":\"" + String(running ? running->label : "?") + "\",";
 		json += "\"otaState\":\"" + String(otaRunningStateName()) + "\",";
-		json += "\"uptimeS\":" + String(millis() / 1000);
+		json += "\"uptimeS\":" + String(millis() / 1000) + ",";
+		json += "\"heap\":" + String(ESP.getFreeHeap()) + ",";
+		json += "\"minHeap\":" + String(ESP.getMinFreeHeap()) + ",";
+		json += "\"ble\":\"" + String(!bleReady ? "off" : (bleConnected ? "connected" : "advertising")) + "\"";
 		json += "}";
 		server.send(200, "application/json", json);
 	});
@@ -922,32 +1330,19 @@ void setup() {
 		DebugLog.println("CAN initialization failed. Check CAN wiring and transceiver.");
 	}
 
-	// Flash storage is already mounted (see top of setup()); now that the clock
-	// situation is known, open (or resume appending to) the data file if
-	// synced — eagerly, with a placeholder-width header, so the file exists
-	// immediately (useful for bench testing without real CAN data). The
-	// header gets trimmed to the real cell count on the first CAN row
-	// actually logged (see trimDataFileHeaderIfNeeded()) — only when this
-	// call is the one creating the file fresh, not when resuming an
-	// existing one that already has a meaningful header.
+	// Flash storage is already mounted (see top of setup()); open the data
+	// file now if NTP set the clock, otherwise once the phone sets it over BLE.
 	if (fsMounted) {
 		if (timeSynced) {
-			bool wasNewFile = !LittleFS.exists(DATA_FILE_PATH);
-			if (openDataFile(MAX_TOTAL_CELL_COUNT)) {
-				if (wasNewFile) {
-					dataFileNeedsHeaderTrim = true;
-				}
-				DebugLog.printf("Logging enabled: %s\n", DATA_FILE_PATH);
-				logFile.flush();
-			} else {
-				DebugLog.println("Failed to open data file for writing.");
-			}
+			enableDataLogging();
 		} else {
-			DebugLog.println("Time not synced this boot; logging disabled for this session.");
+			DebugLog.println("Time not synced at boot; logging starts once a phone sets the clock over BLE.");
 		}
 	}
 
 	memset(bmsModules, 0, sizeof(bmsModules));
+
+	bleBegin();
 
 	Serial.printf("[Heap] End of setup — free: %u, largest block: %u\n",
 		(unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
@@ -1316,6 +1711,7 @@ void loop() {
 	server.handleClient();
 	ElegantOTA.loop();
 	otaSafetyLoop();
+	bleLoop();
 
 	// 2. THE IDLE PROXIMITY ENGINE (Monitors home location arrival states)
 	if (isPackIdle()) {
@@ -1338,6 +1734,7 @@ void loop() {
 			if (!LittleFS.exists(DATA_FILE_PATH)) {
 				DebugLog.println("[Idle Sensor] No data file this session; nothing to upload.");
 			} else {
+				bleAbortTransfer(); // the sync reads, and may delete, the data file
 				DebugLog.println("[Idle Sensor] Booting up Wi-Fi Radio Hardware...");
 
 				// 1. Reactivate station mode cleanly without dropping credential buffers

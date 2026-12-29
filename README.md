@@ -6,11 +6,12 @@ An ESP32-S3-based logger for ZEVA BMS CAN data. It listens for ZEVA BMS packets 
 - uses ESP32 TWAI (native CAN) on pins `TX=IO12`, `RX=IO14` at 250 kbps
 - listens for 29-bit ZEVA BMS packet IDs starting at decimal `300`, plus core EVMS broadcasts (pack voltage/current, per-module cell counts)
 - merges module data into a single contiguous pack row per print/log cycle
-- logs to a single file (`/data.csv`) on a LittleFS partition in internal flash, only while the clock has been NTP-synced this boot and pack current is non-zero (charging or discharging) — idle rows and rows from unsynced sessions are still printed to Serial but not written to flash
+- logs to a single file (`/data.csv`) on a LittleFS partition in internal flash, only once the clock has been set this boot (by NTP over home WiFi, or by a phone over BLE) and pack current is non-zero (charging or discharging) — idle rows and rows from unsynced sessions are still printed to Serial but not written to flash
 - if flash storage fills up (about 11.8 MB usable), logging pauses until the next home sync clears the file — see [Flash storage](#flash-storage)
 - the local file is deleted only once its contents are *fully* synced to Drive, so the next row logged starts a fresh file — a backlog too big to sync in one pass instead makes incremental progress via a persistent byte offset — see [Idle-triggered Drive sync](#idle-triggered-drive-sync)
 - hosts a WiFi access point (`ZEVA CAN`, device at `10.1.1.1`) serving a live dashboard (voltage/current + per-cell trend charts), plus firmware OTA updates at `/update` via ElegantOTA, with automatic rollback if a new image isn't confirmed — see [Flashing firmware over WiFi (OTA)](#flashing-firmware-over-wifi-ota)
 - automatically detects when the vehicle has been idle (current within a small deadband of 0 A) for 15 seconds, and if a known home WiFi network is in range, syncs the entire not-yet-synced backlog to a persistent file on Google Drive — one bounded batch at a time (read into RAM with WiFi off, then WiFi on to upload), looping through batches until fully caught up rather than syncing only a capped amount per visit — see [Idle-triggered Drive sync](#idle-triggered-drive-sync)
+- advertises a Bluetooth LE service (`ZEVA CAN`) so a phone can set the clock, read status, stream `/data.csv` and receive live pack data without any WiFi — see [Bluetooth (BLE) interface](#bluetooth-ble-interface)
 - can optionally mirror boot/connectivity/upload events (not raw telemetry) to a single evergreen `/log.txt` debug file in flash with per-line timestamps, so a run can be diagnosed without a serial monitor attached — off by default, see [Debug/event log](#debugevent-log-logtxt)
 
 ## Required hardware
@@ -65,8 +66,11 @@ Note: the Drive file just keeps growing across every successful sync (there's no
 1. Try connecting to home WiFi (≤10s). If found, sync the clock via NTP, then disconnect.
 2. Start the `ZEVA CAN` access point at `10.1.1.1` and the web dashboard + OTA server. The AP stays up from then on, except while an idle sync has the radio connected to home WiFi; it comes back as soon as the sync finishes.
 3. Initialize CAN (flash storage is mounted at the very start of boot). If the clock was synced in step 1, open (or resume appending to) `/data.csv`. A brand-new file gets a placeholder-width header (`cell1..cell192`, covering the maximum possible module/cell configuration) so the file exists immediately — useful for bench testing without a live CAN bus — and that header is rewritten to the real cell count the moment the first actual CAN row is logged (see CSV data file format).
+4. Start BLE advertising (see [Bluetooth (BLE) interface](#bluetooth-ble-interface)).
 
-If home WiFi isn't in range at boot, the ESP32's clock is never set for that boot session (the access point has no internet, so it can't provide NTP), and logging is skipped entirely — CAN data still prints to Serial for live viewing, but nothing is written to flash, since row timestamps are wall-clock based and would be meaningless without a synced clock. This also means a session with no clock sync has no data file to upload later, so the idle-triggered Drive sync becomes a no-op for that boot.
+If home WiFi isn't in range at boot, the clock stays unset (the access point has no internet, so it can't provide NTP) until a phone connects over BLE and sends the time. Until then nothing is written to flash — CAN data still prints to Serial — since row timestamps are wall-clock based. The moment the phone sets the clock, `/data.csv` is opened exactly as in step 3 and logging starts. The logger is normally always powered, so one phone connection after a power loss covers everything until the next one.
+
+Timestamps use the NSW/VIC/ACT/TAS timezone rules (`TIMEZONE` in `src/main.cpp`: AEST, AEDT from the first Sunday in October to the first Sunday in April). Before firmware v5, the clock was configured with `configTime(10h, 3600)`, which expands to US daylight-saving dates — so rows logged by earlier firmware are an hour off for most of the year (one hour behind during Australian summer, one hour ahead during Australian winter).
 
 ## Flashing firmware over WiFi (OTA)
 No USB cable needed. PlatformIO doesn't push anything anywhere by itself — it only builds the `.bin` file; you upload that file manually through ElegantOTA's web page.
@@ -130,12 +134,28 @@ This only runs once per idle period (it resets the next time current leaves the 
 ```
 timestamp,packV,packI,cell1,cell2,...,cellN
 ```
-- `timestamp`: local wall-clock date/time, formatted `YYYY-MM-DD HH:MM:SS`. Rows are only ever written once NTP has synced the clock that boot (see Boot sequence), so this is always a real, human-readable value — safe to sort/plot across multiple sessions without the timestamp resetting or losing meaning
+- `timestamp`: local wall-clock date/time, formatted `YYYY-MM-DD HH:MM:SS`. Rows are only ever written once the clock has been set that boot, by NTP or by a phone over BLE (see Boot sequence), so this is always a real, human-readable value — safe to sort/plot across multiple sessions without the timestamp resetting or losing meaning
 - `packV`: pack voltage in volts (raw ZEVA value is in tenths of a volt)
 - `packI`: pack current in amps, rounded to 0.1 A (raw ZEVA current is a signed 24-bit value offset by 8,388,608)
 - `cellN`: individual cell voltage in volts to 3 decimal places (raw ZEVA cell voltage is in millivolts); the number of cell columns in a given row depends on how many modules/cells are actually active, not a fixed count
 - locally, the header row is written once each time `/data.csv` is (re)created — i.e. once per full sync cycle, since the file (and its `/data.offset` marker) are only deleted once fully synced, not after each partial batch. On Drive, Code.gs strips the header from every batch except the one starting at offset 0, so the combined file only ever has one header row at the top
 - a brand-new `/data.csv` is created at boot with a placeholder-width header (`cell1..cell192`, the maximum possible across `MAX_BMS_MODULES` × 12 cells/module) so the file exists immediately even with no CAN bus connected. The moment the first real CAN row is logged, that header is discarded and rewritten to the actual cell count from that row (`cell1..cellN`) — safe because at that point the file still contains nothing but the placeholder header itself, no real rows yet. This trim only ever happens once per boot, and only for a file setup() genuinely created fresh; resuming an existing `/data.csv` (from an earlier boot this session, or an unsynced backlog) leaves its already-real header untouched (see `openDataFile()` / `trimDataFileHeaderIfNeeded()`)
+
+## Bluetooth (BLE) interface
+The logger advertises as `ZEVA CAN` over Bluetooth LE (NimBLE, one connection at a time) so a phone can talk to it with no WiFi involved — the groundwork for replacing the home-WiFi Drive sync with a web page on GitHub Pages, opened in a Web Bluetooth browser such as **Bluefy** on iPhone (iOS Safari doesn't support Web Bluetooth). It runs alongside the access point, OTA and home sync; nothing over BLE deletes data or moves the sync offset yet.
+
+Service `e7a10000-3c5b-4f8e-9d21-6b0f2a9c4d17`:
+
+| Characteristic | UUID | Properties | Contents |
+|---|---|---|---|
+| Status | `e7a10001-…` | read | JSON, refreshed every second: `fw`, `ota` (OTA state), `time` (clock set?), `now` (Unix time), `log` (data file open?), `file` (data file size), `synced` (sync offset), `fsFree`, `heap`, `minHeap`, `up` (seconds), `xfer` (stream running?) |
+| Control | `e7a10002-…` | write | UTF-8 text commands: `time <unix seconds UTC>` sets the clock (and starts logging if it wasn't already); `get <byte offset>` streams `/data.csv` from that offset on Data; `stop` cancels a stream |
+| Data | `e7a10003-…` | notify | File stream packets: 4-byte little-endian file offset, then the bytes at that offset. A packet with no bytes and offset equal to the file size marks the end; offset `0xFFFFFFFF` means the stream was aborted (phone disconnected, a home sync started, or the file was recreated) |
+| Live | `e7a10004-…` | notify | One pack snapshot per second while subscribed, split across packets as `[frame#][part][part count]` + a slice of `[u16 packV in 0.1 V][i32 packI in mA][u16 cell count][u16 cell mV …]`, all little-endian. Lossy: a frame that can't be fully sent is dropped |
+
+All the full UUIDs share the suffix `-3c5b-4f8e-9d21-6b0f2a9c4d17`. A stream covers the file as it was when `get` arrived; rows logged meanwhile can be fetched with another `get` from where it ended. Because the commands are plain text, it can be exercised with a generic BLE app such as **nRF Connect** before the web page exists.
+
+All BLE work (commands, file reads, sending) happens in `loop()`, a few packets per pass so CAN reception keeps up, and never at the same time as logging or the home sync. The web dashboard's status line shows free heap (and the lowest it's been since boot) plus the BLE state, since BLE shares memory with WiFi and the home sync needs a healthy margin to bring WiFi up.
 
 ## Debug/event log (`/log.txt`)
 A single evergreen text file in flash storage that mirrors boot, WiFi/NTP, and upload events (not raw telemetry) with a timestamp on each line — useful for figuring out what happened on a run with no serial monitor attached (e.g. battery-powered breadboard testing). It's opened before any WiFi activity, so it captures the whole boot sequence, including cases where NTP never syncs. Each line is prefixed `[YYYY-MM-DD HH:MM:SS]` once the clock is synced, or `[boot+Nms]` before that. It is never rotated or purged — it just keeps growing across boots — and it does *not* duplicate the per-row CSV telemetry or the 1-second "waiting for data" heartbeat, only connectivity/upload-relevant events (WiFi search results, NTP sync, storage errors, idle-sensor scans, upload attempts and responses).
