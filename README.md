@@ -74,6 +74,8 @@ If home WiFi isn't in range at boot, the clock stays unset (the access point has
 Timestamps use the NSW/VIC/ACT/TAS timezone rules (`TIMEZONE` in `src/main.cpp`: AEST, AEDT from the first Sunday in October to the first Sunday in April). Before firmware v5, the clock was configured with `configTime(10h, 3600)`, which expands to US daylight-saving dates — so rows logged by earlier firmware are an hour off for most of the year (one hour behind during Australian summer, one hour ahead during Australian winter).
 
 ## Flashing firmware over WiFi (OTA)
+There are two ways to update without a cable: over Bluetooth from the web page (firmware v7+, see [Firmware update over Bluetooth](#firmware-update-over-bluetooth)), or over the `ZEVA CAN` WiFi as described here. Keep the WiFi way working as the fallback.
+
 No USB cable needed. PlatformIO doesn't push anything anywhere by itself — it only builds the `.bin` file; you upload that file manually through ElegantOTA's web page.
 
 1. **Build (don't flash) the new firmware**: `pio run -e esp32s3`. This produces `.pio/build/esp32s3/firmware.bin` on your computer — it does not touch the ESP32.
@@ -89,7 +91,7 @@ No USB cable needed. PlatformIO doesn't push anything anywhere by itself — it 
 ### Automatic rollback (OTA safety net)
 There's no USB recovery path in normal use, so a new image has to prove it still lets you back in before it's kept. The Arduino-ESP32 bootloader has app rollback enabled: a freshly flashed image boots in the `pending-verify` state, and if the chip resets while it's still pending, the bootloader goes back to the previous image.
 
-The firmware confirms a new image only once **a client has loaded the dashboard (or `/data` / `/status`) and it has been up for 30 seconds**. If that hasn't happened within **15 minutes** of boot — because the image crashes, hangs, or the access point doesn't come up — it rolls itself back. The home Drive sync is held off while an image is unconfirmed, so it can't take the AP down during that window.
+The firmware confirms a new image only once **a client has loaded the dashboard (or `/data` / `/status`), or the web page has written `pair` over a paired Bluetooth link, and it has been up for 30 seconds**. (The page does that automatically whenever it connects to firmware that's still `pending-verify`.) If that hasn't happened within **15 minutes** of boot — because the image crashes, hangs, or the access point doesn't come up — it rolls itself back. The home Drive sync is held off while an image is unconfirmed, so it can't take the AP down during that window.
 
 **So after every OTA: rejoin `ZEVA CAN` and open `http://10.1.1.1` within 15 minutes**, and keep it open for at least 30 seconds after boot. The status line under the heading shows:
 
@@ -149,6 +151,7 @@ The logger advertises as `ZEVA CAN` over Bluetooth LE (NimBLE, one connection at
 [`docs/index.html`](docs/index.html) is served by GitHub Pages at `https://soyachips.github.io/ZEVA_CAN_Logger/` (Settings > Pages: deploy from branch `main`, folder `/docs`). Open it in **Bluefy** and tap **Connect**. It sets the logger's clock from the phone, shows status and live cell voltages, and has:
 - **Sync to Drive** — uploads everything not yet on Drive to the same Apps Script endpoint the home sync uses, then the logger clears it. The phone needs internet (mobile data or home WiFi, not the `ZEVA CAN` access point)
 - **Save a copy** — downloads the whole data file to the phone (share sheet / Files) without changing anything on the logger
+- **Firmware update** — installs a `firmware.bin` from the phone over Bluetooth (see below)
 
 The Apps Script URL is entered once under **Drive upload** and kept only in the phone's browser storage — the page is public, and that URL is effectively a key that can append to your Drive, so it never goes in the repo. **Test connection** checks the URL is reachable without uploading anything. Pasting just the `SECRET_UPLOAD_SCRIPT_PATH` value (`/macros/s/…/exec`) works too.
 
@@ -163,12 +166,27 @@ Service `e7a10000-3c5b-4f8e-9d21-6b0f2a9c4d17`:
 | Status | `e7a10001-…` | read | JSON, refreshed every second: `fw`, `ota` (OTA state), `time` (clock set?), `now` (Unix time), `log` (data file open?), `gen` (data file ID, 0 = no file), `file` (data file size), `synced` (sync offset), `fsFree`, `heap`, `minHeap`, `up` (seconds), `xfer` (stream running?) |
 | Control | `e7a10002-…` | write | UTF-8 text commands: `time <unix seconds UTC>` sets the clock (and starts logging if it wasn't already); `get <byte offset> [gen]` streams `/data.csv` from that offset on Data — with `gen`, it's refused (aborted) if the file has been replaced since; `stop` cancels a stream |
 | Data | `e7a10003-…` | notify | File stream packets: 4-byte little-endian file offset, then the bytes at that offset. A packet with no bytes and offset equal to the file size marks the end; offset `0xFFFFFFFF` means the stream was aborted (phone disconnected, a home sync started, the file was recreated, or `gen` didn't match) |
-| Commit | `e7a10005-…` | write, **paired only** | UTF-8 text: `pair` (no-op, used to trigger pairing up front); `ack <gen> <offset>` — everything before `offset` is safely on Drive: moves the shared sync offset forward, or deletes the file when `offset` is its full size. Ignored if `gen` doesn't match or `offset` is past the end. Requires an encrypted, passkey-authenticated (bonded) link, enforced by NimBLE |
+| Commit | `e7a10005-…` | write, **paired only** | UTF-8 text: `pair` (no-op, used to trigger pairing up front); `ack <gen> <offset>` — everything before `offset` is safely on Drive: moves the shared sync offset forward, or deletes the file when `offset` is its full size. Ignored if `gen` doesn't match or `offset` is past the end. Requires an encrypted, passkey-authenticated (bonded) link, enforced by NimBLE. Also `ota begin <size> <sha256 hex>`, `ota end`, `ota abort` (see Firmware update over Bluetooth) |
+| OTA | `e7a10006-…` | write (**paired only**), notify | Firmware image packets `[u32 offset][bytes]`, written with response. Notifies progress `[u32 bytes received][u8 state][u8 error]`: state 0 idle, 1 receiving, 2 verifying, 3 installed (restarting), 4 failed |
 | Live | `e7a10004-…` | notify | One pack snapshot per second while subscribed, split across packets as `[frame#][part][part count]` + a slice of `[u16 packV in 0.1 V][i32 packI in mA][u16 cell count][u16 cell mV …]`, all little-endian. Lossy: a frame that can't be fully sent is dropped |
 
 All the full UUIDs share the suffix `-3c5b-4f8e-9d21-6b0f2a9c4d17`. A stream covers the file as it was when `get` arrived; rows logged meanwhile can be fetched with another `get` from where it ended.
 
 **The data file ID (`gen`)** is a random number given to each new `/data.csv` (stored in `/data.gen`) and replaced whenever the file is deleted or recreated. Offsets only mean something within one file, so the page passes the ID it saw in Status to `get` and `ack`, and the logger refuses either if its file has been replaced in between (say, a home sync finished and logging started a new file). BLE and the home sync share the same `/data.offset`, so whichever one runs next picks up where the other left off.
+
+### Firmware update over Bluetooth
+From v7, the page's **Firmware update** card installs a `firmware.bin` chosen from the phone's Files app — no need to join the `ZEVA CAN` WiFi. Build it as usual (`pio run -e esp32s3`), get `.pio/build/esp32s3/firmware.bin` onto the phone (e.g. via Drive), open the page in Bluefy, connect, choose the file and tap **Install** twice.
+
+**The firmware file is never hosted on GitHub Pages**, even though that would save a step: `firmware.bin` has the WiFi passwords, AP password, Apps Script path and BLE passkey from `secrets.h` compiled into it, and the repo is public.
+
+How it works:
+1. The page checks the file starts with the ESP32 image magic byte (`0xE9`) and fits the 2 MB slot, and computes its SHA-256.
+2. It pairs, then sends `ota begin <size> <sha256>` on Commit. The logger refuses if the *running* firmware is still `pending-verify` — writing the other slot then would destroy the only image to roll back to.
+3. It writes the image to the OTA characteristic in packets of up to 240 bytes, in windows of 12, waiting after each window for the logger's progress notification. The logger copies packets into a 24-deep queue from the NimBLE task and writes them to flash from `loop()` (through the same Arduino `Update` library the WiFi upload uses), so the queue can never overflow even while flash erases stall `loop()`. An out-of-order packet, an overflow, a write error, 30 s without data or a dropped connection all abort the update cleanly; the running firmware is untouched.
+4. `ota end`: the logger compares the SHA-256 of what it wrote against the phone's, then `Update.end()` has ESP-IDF validate the image and switch the boot slot. It restarts 1.5 s later.
+5. The new image boots `pending-verify`. The page reconnects by itself (or tap **Reconnect** within 15 minutes) and writes `pair`, which confirms it — the same automatic rollback applies as for a WiFi update.
+
+The transfer runs at roughly 3–7 KB/s depending on the connection interval iOS picks, so a 1.25 MB image takes a few minutes; keep the page open and the phone awake. While it runs, file streams, live data and the home sync pause. CAN logging carries on, though flash erases can briefly delay it, so update while parked.
 
 **Pairing:** the logger has no screen, so it uses a fixed passkey (`SECRET_BLE_PASSKEY`) as its "display". Bonds are kept in NVS, which survives OTA updates. If pairing ever gets stuck (e.g. a mistyped passkey), forget `ZEVA CAN` in iOS Settings > Bluetooth and sync again to re-pair. Because the commands are plain text, it can be exercised with a generic BLE app such as **nRF Connect** before the web page exists.
 

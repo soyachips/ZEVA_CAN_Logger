@@ -10,6 +10,8 @@
 #include <esp_timer.h>
 #include <sys/time.h>
 #include <NimBLEDevice.h>
+#include <Update.h>
+#include <mbedtls/sha256.h>
 
 #include "secrets.h"
 #include "chartjs_gz.h"
@@ -17,7 +19,7 @@
 // --- FIRMWARE VERSION ---
 // Bump on every OTA so the dashboard shows which image is actually running.
 // The build timestamp distinguishes rebuilds even if the version isn't bumped.
-static const char *FW_VERSION = "6";
+static const char *FW_VERSION = "7";
 static const char *FW_BUILD = __DATE__ " " __TIME__;
 
 // --- NETWORK CREDENTIAL MANAGEMENT ---
@@ -936,6 +938,7 @@ static const char *BLE_DEVICE_NAME = "ZEVA CAN";
 #define BLE_DATA_UUID    "e7a10003-3c5b-4f8e-9d21-6b0f2a9c4d17"
 #define BLE_LIVE_UUID    "e7a10004-3c5b-4f8e-9d21-6b0f2a9c4d17"
 #define BLE_COMMIT_UUID  "e7a10005-3c5b-4f8e-9d21-6b0f2a9c4d17"
+#define BLE_OTA_UUID     "e7a10006-3c5b-4f8e-9d21-6b0f2a9c4d17"
 
 // Commit writes need an encrypted, authenticated (passkey-paired) link: they
 // can make the logger delete data. iOS shows its pairing prompt the first
@@ -961,7 +964,7 @@ static const int BLE_MIN_FREE_MBUFS = 4;
 // data length extension (251 - 4 L2CAP - 3 ATT).
 static const uint16_t BLE_MAX_VALUE_LEN = 244;
 static const uint32_t BLE_STREAM_ABORTED = 0xFFFFFFFF;
-static const size_t BLE_COMMAND_MAX = 64;
+static const size_t BLE_COMMAND_MAX = 128; // "ota begin <size> <64 hex chars>" is ~82
 
 static NimBLECharacteristic *bleStatusChr = nullptr;
 static NimBLECharacteristic *bleDataChr = nullptr;
@@ -1029,6 +1032,49 @@ class BleCommitCallbacks : public NimBLECharacteristicCallbacks {
 class BleLiveCallbacks : public NimBLECharacteristicCallbacks {
 	void onSubscribe(NimBLECharacteristic *chr, ble_gap_conn_desc *desc, uint16_t subValue) override {
 		bleLiveSubscribed = (subValue & 0x0001) != 0;
+	}
+};
+
+// --- Firmware update over BLE: state shared with the NimBLE task ---
+// The phone writes [u32 offset][bytes] packets (with response) to the OTA
+// characteristic. The callback only copies each one into a queue; loop()
+// writes them to flash (see bleOtaLoop()). The phone sends a bounded window
+// of packets, then waits for a progress notification before sending more, so
+// the queue can't overflow even while flash erases stall loop() — if it ever
+// does, the update fails cleanly rather than silently skipping data.
+enum BleOtaState : uint8_t { OTA_IDLE = 0, OTA_RECEIVING = 1, OTA_VERIFYING = 2, OTA_DONE = 3, OTA_FAILED = 4 };
+enum BleOtaError : uint8_t {
+	OTA_ERR_NONE = 0, OTA_ERR_BEGIN = 1, OTA_ERR_SEQUENCE = 2, OTA_ERR_OVERFLOW = 3, OTA_ERR_WRITE = 4,
+	OTA_ERR_SIZE = 5, OTA_ERR_HASH = 6, OTA_ERR_FINISH = 7, OTA_ERR_TIMEOUT = 8, OTA_ERR_DISCONNECTED = 9,
+	OTA_ERR_UNCONFIRMED = 10,
+};
+struct BleOtaChunk {
+	uint32_t offset;
+	uint16_t len;
+	uint8_t data[BLE_MAX_VALUE_LEN];
+};
+static const int BLE_OTA_QUEUE_DEPTH = 24;            // the page's window is 12 packets
+static const uint32_t BLE_OTA_IDLE_TIMEOUT_MS = 30000;
+static QueueHandle_t bleOtaQueue = nullptr;
+static volatile bool bleOtaOverflow = false;
+static volatile BleOtaState bleOtaState = OTA_IDLE;
+static NimBLECharacteristic *bleOtaChr = nullptr;
+
+// Writable only over a passkey-paired link, like Commit (NimBLE enforces it).
+class BleOtaCallbacks : public NimBLECharacteristicCallbacks {
+	void onWrite(NimBLECharacteristic *chr, ble_gap_conn_desc *desc) override {
+		if (bleOtaState != OTA_RECEIVING) return;
+		NimBLEAttValue value = chr->getValue();
+		if (value.length() <= 4 || value.length() > 4 + BLE_MAX_VALUE_LEN) {
+			bleOtaOverflow = true; // malformed: fail rather than guess
+			return;
+		}
+		BleOtaChunk chunk;
+		const uint8_t *p = value.data();
+		chunk.offset = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+		chunk.len = value.length() - 4;
+		memcpy(chunk.data, p + 4, chunk.len);
+		if (xQueueSend(bleOtaQueue, &chunk, 0) != pdTRUE) bleOtaOverflow = true;
 	}
 };
 
@@ -1189,16 +1235,17 @@ static void bleUpdateStatus() {
 	size_t fileSize = dataFileSize();
 	size_t fsFree = fsMounted ? LittleFS.totalBytes() - LittleFS.usedBytes() : 0;
 
-	char json[288];
+	char json[320];
 	int len = snprintf(json, sizeof(json),
 		"{\"fw\":\"%s\",\"ota\":\"%s\",\"time\":%s,\"now\":%ld,\"log\":%s,"
 		"\"gen\":%u,\"file\":%u,\"synced\":%u,\"fsFree\":%u,\"heap\":%u,\"minHeap\":%u,"
-		"\"up\":%lu,\"xfer\":%s}",
+		"\"up\":%lu,\"xfer\":%s,\"mtu\":%u,\"upd\":%u}",
 		FW_VERSION, otaRunningStateName(), timeSynced ? "true" : "false",
 		(long)time(nullptr), logFile ? "true" : "false",
 		(unsigned)dataFileGen, (unsigned)fileSize, (unsigned)readSyncOffset(), (unsigned)fsFree,
 		(unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
-		(unsigned long)(millis() / 1000), bleXfer.active ? "true" : "false");
+		(unsigned long)(millis() / 1000), bleXfer.active ? "true" : "false",
+		(unsigned)blePeerMtu, (unsigned)bleOtaState);
 	if (len > 0 && len < (int)sizeof(json)) {
 		bleStatusChr->setValue((uint8_t *)json, (size_t)len);
 	}
@@ -1230,14 +1277,209 @@ static void bleHandleAck(uint32_t gen, size_t offset) {
 	}
 }
 
+// --- Firmware update over BLE (loop() side) ---
+// Flow: Commit "ota begin <size> <sha256 hex>" -> OTA packets -> Commit
+// "ota end". The image goes through the same Arduino Update path as the WiFi
+// upload, so it's validated by ESP-IDF and boots pending-verify under the
+// rollback safety net. The SHA-256 additionally proves the phone's file
+// arrived intact before anything is activated.
+static struct {
+	BleOtaError error;
+	size_t size;
+	size_t received;
+	uint8_t expectedHash[32];
+	mbedtls_sha256_context sha;
+	bool shaActive;
+	uint32_t lastDataMs;
+	uint32_t restartAtMs;
+	uint32_t lastNotifyMs;
+	bool notifyPending;
+} bleOta;
+
+static bool bleOtaBusy() {
+	return bleOtaState == OTA_RECEIVING || bleOtaState == OTA_VERIFYING || bleOtaState == OTA_DONE;
+}
+
+static void bleOtaReleaseHash() {
+	if (bleOta.shaActive) {
+		mbedtls_sha256_free(&bleOta.sha);
+		bleOta.shaActive = false;
+	}
+}
+
+static void bleOtaFail(BleOtaError error, const char *why) {
+	if (Update.isRunning()) Update.abort();
+	bleOtaReleaseHash();
+	bleOtaState = OTA_FAILED;
+	bleOta.error = error;
+	bleOta.notifyPending = true;
+	DebugLog.printf("[BLE OTA] Failed (%d): %s\n", (int)error, why);
+}
+
+// Progress notification: [u32 bytes received][u8 state][u8 error]
+static void bleOtaNotify() {
+	uint8_t pkt[6];
+	putLE32(pkt, (uint32_t)bleOta.received);
+	pkt[4] = (uint8_t)bleOtaState;
+	pkt[5] = (uint8_t)bleOta.error;
+	if (bleNotify(bleOtaChr, pkt, sizeof(pkt))) {
+		bleOta.notifyPending = false;
+		bleOta.lastNotifyMs = millis();
+	}
+}
+
+static bool parseHexHash(const char *hex, uint8_t out[32]) {
+	if (strlen(hex) != 64) return false;
+	for (int i = 0; i < 32; ++i) {
+		char byteStr[3] = { hex[i * 2], hex[i * 2 + 1], 0 };
+		char *end = nullptr;
+		long v = strtol(byteStr, &end, 16);
+		if (*end != 0) return false;
+		out[i] = (uint8_t)v;
+	}
+	return true;
+}
+
+static void bleOtaBegin(size_t size, const char *hashHex) {
+	if (Update.isRunning()) Update.abort();
+	bleOtaReleaseHash();
+	bleOta.error = OTA_ERR_NONE;
+	bleOta.size = size;
+	bleOta.received = 0;
+	bleOta.restartAtMs = 0;
+
+	// Writing the other slot would destroy the only image to roll back to
+	if (otaPendingVerify) {
+		bleOtaFail(OTA_ERR_UNCONFIRMED, "the running firmware isn't confirmed yet");
+		return;
+	}
+	if (!parseHexHash(hashHex, bleOta.expectedHash)) {
+		bleOtaFail(OTA_ERR_BEGIN, "bad SHA-256");
+		return;
+	}
+	const esp_partition_t *next = esp_ota_get_next_update_partition(nullptr);
+	if (!next || size == 0 || size > next->size) {
+		bleOtaFail(OTA_ERR_SIZE, "image size doesn't fit the update slot");
+		return;
+	}
+
+	bleAbortTransfer();
+	bleXfer.abortPending = false;
+	xQueueReset(bleOtaQueue);
+	bleOtaOverflow = false;
+	if (!Update.begin(size)) {
+		bleOtaFail(OTA_ERR_BEGIN, Update.errorString());
+		return;
+	}
+	mbedtls_sha256_init(&bleOta.sha);
+	mbedtls_sha256_starts_ret(&bleOta.sha, 0);
+	bleOta.shaActive = true;
+	bleOta.lastDataMs = millis();
+	bleOtaState = OTA_RECEIVING;
+	bleOta.notifyPending = true;
+	DebugLog.printf("[BLE OTA] Receiving %u-byte firmware into %s.\n", (unsigned)size, next->label);
+}
+
+static void bleOtaEnd() {
+	if (bleOtaState != OTA_RECEIVING) {
+		DebugLog.println("[BLE OTA] \"ota end\" ignored: no update in progress.");
+		return;
+	}
+	if (bleOta.received != bleOta.size) {
+		bleOtaFail(OTA_ERR_SIZE, "ended before the whole image arrived");
+		return;
+	}
+	bleOtaState = OTA_VERIFYING;
+	uint8_t hash[32];
+	mbedtls_sha256_finish_ret(&bleOta.sha, hash);
+	bleOtaReleaseHash();
+	if (memcmp(hash, bleOta.expectedHash, sizeof(hash)) != 0) {
+		bleOtaFail(OTA_ERR_HASH, "SHA-256 mismatch: the image was corrupted in transfer");
+		return;
+	}
+	if (!Update.end()) { // ESP-IDF validates the image and switches the boot slot
+		bleOtaFail(OTA_ERR_FINISH, Update.errorString());
+		return;
+	}
+	bleOtaState = OTA_DONE;
+	bleOta.notifyPending = true;
+	bleOta.restartAtMs = millis() + 1500; // time for the phone to hear "done"
+	DebugLog.println("[BLE OTA] Firmware verified and installed; restarting.");
+}
+
+static void bleOtaAbort(const char *why) {
+	if (bleOtaState == OTA_RECEIVING || bleOtaState == OTA_VERIFYING) {
+		if (Update.isRunning()) Update.abort();
+		bleOtaReleaseHash();
+		DebugLog.printf("[BLE OTA] Cancelled: %s\n", why);
+	}
+	bleOtaState = OTA_IDLE;
+	bleOta.error = OTA_ERR_NONE;
+	bleOta.notifyPending = true;
+}
+
+// Writes queued packets to flash, a bounded number per loop() so CAN
+// reception keeps going, and reports progress.
+static void bleOtaLoop() {
+	if (bleOtaState == OTA_RECEIVING) {
+		if (bleOtaOverflow) {
+			bleOtaFail(OTA_ERR_OVERFLOW, "packets arrived faster than they could be written");
+		} else {
+			BleOtaChunk chunk;
+			for (int i = 0; i < 8 && xQueueReceive(bleOtaQueue, &chunk, 0) == pdTRUE; ++i) {
+				if (chunk.offset != bleOta.received) {
+					bleOtaFail(OTA_ERR_SEQUENCE, "packet out of sequence");
+					break;
+				}
+				if (bleOta.received + chunk.len > bleOta.size) {
+					bleOtaFail(OTA_ERR_SIZE, "more data than announced");
+					break;
+				}
+				if (Update.write(chunk.data, chunk.len) != chunk.len) {
+					bleOtaFail(OTA_ERR_WRITE, Update.errorString());
+					break;
+				}
+				mbedtls_sha256_update_ret(&bleOta.sha, chunk.data, chunk.len);
+				bleOta.received += chunk.len;
+				bleOta.lastDataMs = millis();
+				bleOta.notifyPending = true;
+			}
+			if (bleOtaState == OTA_RECEIVING && millis() - bleOta.lastDataMs > BLE_OTA_IDLE_TIMEOUT_MS) {
+				bleOtaFail(OTA_ERR_TIMEOUT, "no data for 30 s");
+			}
+		}
+	}
+
+	// Report when the queue has drained (the phone is waiting on that) or
+	// periodically during a long burst
+	if (bleOta.notifyPending && bleConnected
+		&& (uxQueueMessagesWaiting(bleOtaQueue) == 0 || millis() - bleOta.lastNotifyMs >= 250)) {
+		bleOtaNotify();
+	}
+
+	if (bleOtaState == OTA_DONE && bleOta.restartAtMs && (int32_t)(millis() - bleOta.restartAtMs) >= 0) {
+		ESP.restart();
+	}
+}
+
 static void bleHandleCommand(char source, const char *cmd) {
 	if (source == BLE_SRC_COMMIT) {
-		unsigned long gen = 0, offset = 0;
+		unsigned long gen = 0, offset = 0, size = 0;
+		char hashHex[65] = {0};
 		if (strcmp(cmd, "pair") == 0) {
-			// The page writes this before uploading, to get pairing out of the way
+			// The page writes this before uploading (to get pairing out of the
+			// way) and on connect when new firmware is pending: a working
+			// paired link confirms the new image, like a dashboard visit.
+			otaNoteClientSeen();
 			DebugLog.println("[BLE] Paired link confirmed.");
 		} else if (sscanf(cmd, "ack %lu %lu", &gen, &offset) == 2) {
 			bleHandleAck((uint32_t)gen, (size_t)offset);
+		} else if (sscanf(cmd, "ota begin %lu %64s", &size, hashHex) == 2) {
+			bleOtaBegin((size_t)size, hashHex);
+		} else if (strcmp(cmd, "ota end") == 0) {
+			bleOtaEnd();
+		} else if (strcmp(cmd, "ota abort") == 0) {
+			bleOtaAbort("cancelled from the phone");
 		} else {
 			DebugLog.printf("[BLE] Unknown commit command: %s\n", cmd);
 		}
@@ -1275,8 +1517,9 @@ static void bleHandleCommand(char source, const char *cmd) {
 // only loses BLE; the AP, dashboard and OTA carry on regardless.
 static void bleBegin() {
 	bleCommandQueue = xQueueCreate(4, BLE_COMMAND_MAX);
-	if (!bleCommandQueue) {
-		DebugLog.println("[BLE] Couldn't create command queue; BLE disabled.");
+	bleOtaQueue = xQueueCreate(BLE_OTA_QUEUE_DEPTH, sizeof(BleOtaChunk));
+	if (!bleCommandQueue || !bleOtaQueue) {
+		DebugLog.println("[BLE] Couldn't create queues; BLE disabled.");
 		return;
 	}
 
@@ -1302,6 +1545,9 @@ static void bleBegin() {
 	NimBLECharacteristic *commit = service->createCharacteristic(BLE_COMMIT_UUID,
 		NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN);
 	commit->setCallbacks(new BleCommitCallbacks());
+	bleOtaChr = service->createCharacteristic(BLE_OTA_UUID,
+		NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN | NIMBLE_PROPERTY::NOTIFY);
+	bleOtaChr->setCallbacks(new BleOtaCallbacks());
 	service->start();
 
 	NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
@@ -1328,6 +1574,9 @@ static void bleLoop() {
 		bleDisconnectEvent = false;
 		bleAbortTransfer();
 		bleXfer.abortPending = false; // nobody to tell
+		if (bleOtaState == OTA_RECEIVING) {
+			bleOtaFail(OTA_ERR_DISCONNECTED, "phone disconnected mid-update");
+		}
 		DebugLog.println("[BLE] Phone disconnected.");
 	}
 	if (bleAuthEvent != 0) {
@@ -1340,6 +1589,8 @@ static void bleLoop() {
 		bleHandleCommand(cmd[0], cmd + 1);
 	}
 
+	bleOtaLoop();
+
 	static uint32_t lastStatusMs = 0;
 	if (millis() - lastStatusMs >= BLE_STATUS_INTERVAL_MS) {
 		lastStatusMs = millis();
@@ -1347,6 +1598,7 @@ static void bleLoop() {
 	}
 
 	if (!bleConnected) return;
+	if (bleOtaBusy()) return; // keep the link free for the update
 
 	bleTransferStep();
 
@@ -1881,7 +2133,7 @@ void loop() {
 		// Not while a fresh OTA image is unconfirmed: the sync takes the AP down
 		// and blocks the loop, which would stop the dashboard visit that
 		// confirms it and could run into the rollback deadline mid-sync.
-		if (trackingZeroCurrent && (millis() - zeroCurrentStartTime >= 15000) && !hasScannedThisIdleSession && !otaPendingVerify) {
+		if (trackingZeroCurrent && (millis() - zeroCurrentStartTime >= 15000) && !hasScannedThisIdleSession && !otaPendingVerify && !bleOtaBusy()) {
 			hasScannedThisIdleSession = true;
 
 			DebugLog.println("\n[Idle Sensor] Vehicle stationary for 15s.");

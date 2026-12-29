@@ -32,6 +32,7 @@
   button.secondary { background: #333; }
   button:disabled { opacity: .45; cursor: default; }
   .row-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+  input[type=file] { font: inherit; font-size: 14px; color: var(--text); max-width: 100%; }
   input[type=url] {
     width: 100%; font: inherit; font-size: 14px; color: var(--text); background: #181818;
     border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin: 6px 0 10px;
@@ -123,6 +124,21 @@
     </div>
     <div class="muted" id="lSummary">Waiting for data…</div>
     <div class="cells" id="lCells"></div>
+  </section>
+
+  <section class="card" id="fwCard" hidden>
+    <h2>Firmware update</h2>
+    <p class="muted" style="margin:0 0 10px">Choose the <b>firmware.bin</b> you built (save it to the Files app first). It's sent over Bluetooth; the logger checks it, restarts, and this page reconnects to confirm it. If the new firmware doesn't come back, the logger rolls back to the current one by itself. Takes a few minutes — keep this page open.</p>
+    <input type="file" id="fwFile">
+    <p class="muted" id="fwInfo" style="margin:8px 0 0"></p>
+    <div class="row-buttons" style="margin-top:10px">
+      <button id="fwInstallBtn" disabled>Install</button>
+    </div>
+    <div id="fwProgressWrap" hidden>
+      <progress id="fwProgress" max="1" value="0"></progress>
+      <div class="muted" id="fwProgressText"></div>
+    </div>
+    <p id="fwResult" hidden style="margin:10px 0 0"></p>
   </section>
 
   <section class="card">
@@ -222,7 +238,7 @@ const sendCommand = text => writeText(ch.control, text);
 const sendCommit = text => writeText(ch.commit, text);
 
 // --- Connection ---
-async function connect() {
+async function connect(quiet) {
   try {
     if (!device) {
       device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE_UUID] }] });
@@ -235,29 +251,51 @@ async function connect() {
     ch.control = await service.getCharacteristic(chrUuid(2));
     ch.data = await service.getCharacteristic(chrUuid(3));
     ch.live = await service.getCharacteristic(chrUuid(4));
-    try {
-      ch.commit = await service.getCharacteristic(chrUuid(5));
-    } catch (e) {
-      ch.commit = null; // firmware older than v6: no sync to Drive
-    }
+    ch.commit = await optionalCharacteristic(service, 5); // v6+: sync to Drive
+    ch.ota = await optionalCharacteristic(service, 6);    // v7+: firmware update
 
     ch.data.addEventListener('characteristicvaluechanged', onDataPacket);
     ch.live.addEventListener('characteristicvaluechanged', onLivePacket);
     await gatt(() => ch.data.startNotifications());
     await gatt(() => ch.live.startNotifications());
+    if (ch.ota) {
+      ch.ota.addEventListener('characteristicvaluechanged', onOtaPacket);
+      await gatt(() => ch.ota.startNotifications());
+    }
 
     setConn('on', 'Connected');
     log(`Connected to ${device.name || 'logger'}.`);
-    await setClock();
-    await readStatus();
+    clearInterval(statusTimer);
     statusTimer = setInterval(() => { if (!busy) readStatus(); }, STATUS_POLL_MS);
+    await setClock();
+    const s = await readStatus();
+    // New firmware boots unconfirmed and rolls back unless someone can still
+    // reach it. A working paired Bluetooth link counts, so confirm it here.
+    if (s && s.ota === 'pending-verify' && ch.commit) {
+      log('New firmware is waiting to be confirmed; confirming over Bluetooth.');
+      try {
+        await sendCommit('pair');
+      } catch (e) {
+        log(`Couldn't confirm the new firmware: ${errText(e)}`, true);
+      }
+    }
+    return true;
   } catch (e) {
     if (e && e.name === 'NotFoundError') {
       log('No device chosen.');
-    } else {
+    } else if (!quiet) {
       log(`Connect failed: ${errText(e)}`, true);
     }
     setConn(isConnected() ? 'on' : 'off');
+    return false;
+  }
+}
+
+async function optionalCharacteristic(service, n) {
+  try {
+    return await service.getCharacteristic(chrUuid(n));
+  } catch (e) {
+    return null; // older firmware without this feature
   }
 }
 
@@ -288,6 +326,7 @@ function setConn(state, label) {
   $('statusCard').hidden = !on;
   $('liveCard').hidden = !on;
   $('dataCard').hidden = !on && !copy;
+  $('fwCard').hidden = !(on && ch.ota) && !fwBusy;
   updateButtons();
 }
 
@@ -296,7 +335,9 @@ function updateButtons() {
   $('syncBtn').disabled = !on || busy || !ch.commit;
   $('copyFileBtn').disabled = !on || busy;
   $('setTimeBtn').disabled = busy;
-  $('stopBtn').hidden = !busy;
+  $('stopBtn').hidden = !busy || fwBusy;
+  $('fwInstallBtn').disabled = !on || busy || !fwImage || !ch.ota;
+  $('fwFile').disabled = busy;
 }
 
 // --- Clock ---
@@ -662,6 +703,204 @@ async function copyText() {
   }
 }
 
+// --- Firmware update over Bluetooth ---
+// Flow: pair -> Commit "ota begin <size> <sha256>" -> OTA packets
+// [u32 offset][bytes] in windows of OTA_WINDOW, each window waiting for the
+// logger's progress notification -> Commit "ota end" -> logger verifies,
+// installs and restarts -> page reconnects, which confirms the new image.
+const OTA_WINDOW = 12;          // packets in flight; the logger queues 24
+const OTA_STATE = { IDLE: 0, RECEIVING: 1, VERIFYING: 2, DONE: 3, FAILED: 4 };
+const OTA_ERRORS = {
+  1: "the logger couldn't start the update",
+  2: 'a packet arrived out of order',
+  3: 'packets arrived faster than the logger could write them',
+  4: 'writing to the logger\'s flash failed',
+  5: "the image doesn't fit the update slot",
+  6: 'the image was corrupted in transfer (checksum mismatch)',
+  7: 'the logger rejected the image (not valid firmware for this board)',
+  8: 'the transfer stalled',
+  9: 'the Bluetooth connection dropped',
+  10: "the current firmware isn't confirmed yet — wait until Status shows \"valid\", then try again",
+};
+let fwImage = null;             // { bytes, name, sha }
+let fwBusy = false;             // an install (including the restart) is running
+let fwArmed = false;
+let otaProgress = null;         // last notification: { received, state, error }
+let otaWaiters = [];
+
+function onOtaPacket(event) {
+  const b = bytesOf(event.target.value);
+  if (b.length < 6) return;
+  otaProgress = { received: new DataView(b.buffer).getUint32(0, true), state: b[4], error: b[5] };
+  const waiting = otaWaiters;
+  otaWaiters = [];
+  waiting.forEach(w => w());
+}
+
+// Resolves with the first progress report matching `test` (already received
+// or still to come), or rejects after `timeoutMs`.
+function waitForOta(test, timeoutMs, what) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      done = true;
+      reject(new Error(`The logger stopped responding (${what}).`));
+    }, timeoutMs);
+    const check = () => {
+      if (done) return;
+      if (otaProgress && test(otaProgress)) {
+        done = true;
+        clearTimeout(timer);
+        resolve(otaProgress);
+      } else {
+        otaWaiters.push(check);
+      }
+    };
+    check();
+  });
+}
+
+function throwIfOtaFailed(p) {
+  if (p.state === OTA_STATE.FAILED) {
+    throw new Error(`Update failed: ${OTA_ERRORS[p.error] || `error ${p.error}`}. The logger is still running its current firmware.`);
+  }
+}
+
+function showFwProgress(label, done, total) {
+  $('fwProgressWrap').hidden = false;
+  $('fwProgress').max = total || 1;
+  $('fwProgress').value = done;
+  $('fwProgressText').textContent = label;
+}
+
+function showFwResult(text, kind) {
+  $('fwResult').hidden = false;
+  $('fwResult').className = kind || '';
+  $('fwResult').textContent = text;
+}
+
+async function onFirmwareChosen() {
+  fwImage = null;
+  fwArmed = false;
+  $('fwInstallBtn').textContent = 'Install';
+  $('fwResult').hidden = true;
+  const file = $('fwFile').files[0];
+  if (!file) { $('fwInfo').textContent = ''; updateButtons(); return; }
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (bytes.length < 1024 || bytes[0] !== 0xE9) {
+      throw new Error("That isn't an ESP32 firmware file (expected firmware.bin from .pio/build/esp32s3/).");
+    }
+    if (bytes.length > 2 * 1024 * 1024) {
+      throw new Error(`Too big (${fmtBytes(bytes.length)}); the update slot is 2 MB.`);
+    }
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    const sha = Array.from(digest, x => x.toString(16).padStart(2, '0')).join('');
+    fwImage = { bytes, name: file.name, sha };
+    $('fwInfo').textContent = `${file.name} · ${fmtBytes(bytes.length)} · SHA-256 ${sha.slice(0, 12)}…`;
+    $('fwInfo').className = 'muted';
+  } catch (e) {
+    $('fwInfo').textContent = errText(e);
+    $('fwInfo').className = 'muted bad';
+  }
+  updateButtons();
+}
+
+async function installFirmware() {
+  if (!fwImage) return;
+  if (!fwArmed) {
+    fwArmed = true;
+    $('fwInstallBtn').textContent = 'Tap again to install';
+    setTimeout(() => { fwArmed = false; $('fwInstallBtn').textContent = 'Install'; }, 5000);
+    return;
+  }
+  fwArmed = false;
+  $('fwInstallBtn').textContent = 'Install';
+  $('fwResult').hidden = true;
+  const { bytes, sha } = fwImage;
+  let installed = false;
+  fwBusy = true;
+  await withBusy(async () => {
+    try {
+      showFwProgress('Pairing (enter the passkey if asked)…', 0, bytes.length);
+      await sendCommit('pair');
+      const s = await readStatus(true);
+      if (s.ota === 'pending-verify') throw new Error(OTA_ERRORS[10][0].toUpperCase() + OTA_ERRORS[10].slice(1) + '.');
+
+      otaProgress = null;
+      await sendCommit(`ota begin ${bytes.length} ${sha}`);
+      let p = await waitForOta(p => p.state === OTA_STATE.RECEIVING || p.state === OTA_STATE.FAILED, 10000, 'starting');
+      throwIfOtaFailed(p);
+      log(`Firmware update started (${fmtBytes(bytes.length)}).`);
+
+      const payload = Math.max(20, Math.min(240, (s.mtu || 23) - 3 - 4));
+      const startedAt = performance.now();
+      let offset = 0;
+      while (offset < bytes.length) {
+        for (let i = 0; i < OTA_WINDOW && offset < bytes.length; i++) {
+          const n = Math.min(payload, bytes.length - offset);
+          const pkt = new Uint8Array(4 + n);
+          new DataView(pkt.buffer).setUint32(0, offset, true);
+          pkt.set(bytes.subarray(offset, offset + n), 4);
+          await gatt(() => ch.ota.writeValueWithResponse ? ch.ota.writeValueWithResponse(pkt) : ch.ota.writeValue(pkt));
+          offset += n;
+        }
+        const target = offset;
+        p = await waitForOta(p => p.received >= target || p.state === OTA_STATE.FAILED, 15000, 'writing');
+        throwIfOtaFailed(p);
+        const secs = (performance.now() - startedAt) / 1000;
+        const rate = offset / secs;
+        const left = Math.max(0, (bytes.length - offset) / rate);
+        showFwProgress(`Sending · ${fmtBytes(offset)} of ${fmtBytes(bytes.length)} · ${fmtBytes(Math.round(rate))}/s · about ${Math.ceil(left / 60)} min left`, offset, bytes.length);
+      }
+
+      showFwProgress('Checking the image…', bytes.length, bytes.length);
+      await sendCommit('ota end');
+      p = await waitForOta(p => p.state === OTA_STATE.DONE || p.state === OTA_STATE.FAILED, 30000, 'checking the image');
+      throwIfOtaFailed(p);
+      installed = true;
+      log(`Firmware installed in ${((performance.now() - startedAt) / 1000).toFixed(0)} s; the logger is restarting.`);
+    } catch (e) {
+      if (isConnected() && ch.ota) sendCommit('ota abort').catch(() => {});
+      showFwResult(errText(e), 'bad');
+      log(`Firmware update failed: ${errText(e)}`, true);
+    }
+  });
+  if (installed) await reconnectAfterRestart();
+  fwBusy = false;
+  $('fwProgressWrap').hidden = true;
+  setConn(isConnected() ? 'on' : 'off');
+}
+
+// The logger restarts into the new firmware; reconnect so it gets confirmed
+// (see connect()) before its rollback deadline.
+async function reconnectAfterRestart() {
+  showFwProgress('Installed. Waiting for the logger to restart…', 1, 1);
+  const deadline = Date.now() + 120000;
+  await sleep(10000); // the logger checks for home WiFi before Bluetooth starts
+  while (!isConnected() && Date.now() < deadline) {
+    showFwProgress('Reconnecting to the logger…', 1, 1);
+    await connect(true);
+    if (!isConnected()) await sleep(4000);
+  }
+  if (!isConnected()) {
+    showFwResult('Installed, but the page couldn\'t reconnect. Tap Reconnect within 15 minutes so the new firmware is confirmed — otherwise the logger rolls back to the previous version by itself.', 'warn');
+    return;
+  }
+  showFwProgress('Reconnected. Waiting for the new firmware to confirm…', 1, 1);
+  for (let i = 0; i < 30; i++) {
+    const s = await readStatus();
+    if (s && s.ota === 'valid') {
+      showFwResult(`Done: v${s.fw} is running and confirmed.`, 'good');
+      log(`Firmware v${s.fw} confirmed.`);
+      return;
+    }
+    await sleep(3000);
+  }
+  const s = lastStatus;
+  showFwResult(`Reconnected to v${s ? s.fw : '?'}, but it hasn't confirmed yet (${s ? s.ota : 'unknown'}). Keep the page connected for a minute, or check the Status card.`, 'warn');
+}
+
 // --- Upload URL setting (kept in this phone's storage only) ---
 function normaliseUrl(raw) {
   let v = (raw || '').trim();
@@ -733,6 +972,8 @@ $('saveBtn').addEventListener('click', shareCopy);
 $('copyTextBtn').addEventListener('click', copyText);
 $('saveUrlBtn').addEventListener('click', saveUploadUrl);
 $('testUrlBtn').addEventListener('click', testUploadUrl);
+$('fwFile').addEventListener('change', onFirmwareChosen);
+$('fwInstallBtn').addEventListener('click', installFirmware);
 
 $('uploadUrl').value = getUploadUrl();
 if (!navigator.bluetooth) $('noBluetooth').hidden = false;
