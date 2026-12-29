@@ -549,20 +549,23 @@ async function syncToDrive() {
   await withBusy(async () => {
     let uploaded = 0, confirmed = 0;
     try {
-      const s = await readStatus(true);
-      if (!s.gen || s.file <= s.synced) {
-        showResult('Nothing new to upload.', 'good');
-        log('Sync: nothing new to upload.');
-        return;
-      }
-
-      // Pair before uploading anything: if pairing is cancelled, nothing has
-      // gone to Drive that the logger wouldn't know about.
+      // Pair before anything else — even when there's nothing to upload, so
+      // pairing gets set up (and can be checked) the first time Sync is
+      // tapped. If it's cancelled, nothing has gone to Drive that the logger
+      // wouldn't know about. iOS only asks for the passkey once.
       showProgress('Pairing (enter the passkey if asked)', 0, 0);
       try {
         await sendCommit('pair');
       } catch (e) {
         throw new Error(`Pairing didn't complete (${errText(e)}). Nothing was uploaded. If you typed a wrong passkey, forget "ZEVA CAN" in iOS Settings > Bluetooth and try again.`);
+      }
+      log('Sync: paired link OK.');
+
+      const s = await readStatus(true);
+      if (!s.gen || s.file <= s.synced) {
+        showResult('Paired OK. Nothing new to upload.', 'good');
+        log('Sync: nothing new to upload.');
+        return;
       }
 
       log(`Sync: reading ${fmtBytes(s.file - s.synced)} from the logger.`);
