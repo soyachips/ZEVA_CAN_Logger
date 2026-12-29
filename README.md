@@ -1,17 +1,17 @@
 # ZEVA ESP32 Cell Voltage Logger
 
-An ESP32-S3-based logger for ZEVA BMS CAN data. It listens for ZEVA BMS packets on CAN, logs pack/cell voltages as CSV to the module's internal flash, hosts its own WiFi access point with a live web dashboard, and automatically uploads whatever hasn't been synced yet to Google Drive once it detects it's parked at home.
+An ESP32-S3-based logger for ZEVA BMS CAN data. It listens for ZEVA BMS packets on CAN, logs pack/cell voltages as CSV to the module's internal flash, hosts its own WiFi access point with a live web dashboard, and automatically uploads whatever hasn't been synced yet to Google Drive once it detects it's parked at home. It also talks Bluetooth LE to a web page on GitHub Pages (opened in Bluefy on iPhone) that can set its clock, show live cell voltages, sync to Drive through the phone's internet, and install firmware updates — no WiFi needed.
 
 ## Current behavior
 - uses ESP32 TWAI (native CAN) on pins `TX=IO12`, `RX=IO14` at 250 kbps
 - listens for 29-bit ZEVA BMS packet IDs starting at decimal `300`, plus core EVMS broadcasts (pack voltage/current, per-module cell counts)
 - merges module data into a single contiguous pack row per print/log cycle
 - logs to a single file (`/data.csv`) on a LittleFS partition in internal flash, only once the clock has been set this boot (by NTP over home WiFi, or by a phone over BLE) and pack current is non-zero (charging or discharging) — idle rows and rows from unsynced sessions are still printed to Serial but not written to flash
-- if flash storage fills up (about 11.8 MB usable), logging pauses until the next home sync clears the file — see [Flash storage](#flash-storage)
+- if flash storage fills up (about 11.8 MB usable), logging pauses until the next sync (home WiFi or the phone page) clears the file — see [Flash storage](#flash-storage)
 - the local file is deleted only once its contents are *fully* synced to Drive, so the next row logged starts a fresh file — a backlog too big to sync in one pass instead makes incremental progress via a persistent byte offset — see [Idle-triggered Drive sync](#idle-triggered-drive-sync)
 - hosts a WiFi access point (`ZEVA CAN`, device at `10.1.1.1`) serving a live dashboard (voltage/current + per-cell trend charts), plus firmware OTA updates at `/update` via ElegantOTA, with automatic rollback if a new image isn't confirmed — see [Flashing firmware over WiFi (OTA)](#flashing-firmware-over-wifi-ota)
 - automatically detects when the vehicle has been idle (current within a small deadband of 0 A) for 15 seconds, and if a known home WiFi network is in range, syncs the entire not-yet-synced backlog to a persistent file on Google Drive — one bounded batch at a time (read into RAM with WiFi off, then WiFi on to upload), looping through batches until fully caught up rather than syncing only a capped amount per visit — see [Idle-triggered Drive sync](#idle-triggered-drive-sync)
-- advertises a Bluetooth LE service (`ZEVA CAN`) so a phone can set the clock, read status, stream `/data.csv` and receive live pack data without any WiFi — see [Bluetooth (BLE) interface](#bluetooth-ble-interface)
+- advertises a Bluetooth LE service (`ZEVA CAN`) so a phone can set the clock, read status, receive live pack data, sync `/data.csv` to Drive and install firmware updates without any WiFi; syncing and updating need a passkey-paired link — see [Bluetooth (BLE) interface](#bluetooth-ble-interface)
 - can optionally mirror boot/connectivity/upload events (not raw telemetry) to a single evergreen `/log.txt` debug file in flash with per-line timestamps, so a run can be diagnosed without a serial monitor attached — off by default, see [Debug/event log](#debugevent-log-logtxt)
 
 ## Required hardware
@@ -30,9 +30,9 @@ No SD card: logs are stored in the module's internal flash.
 - Terminate the bus with 120Ω at both ends
 
 ## Flash storage
-`partitions.csv` splits the 16 MB flash into two 2 MB OTA app slots (the firmware is about 1 MB) and an 11.875 MB LittleFS data partition for `/data.csv`, `/data.offset`, `/data.gen` (the data file's ID, see [Bluetooth (BLE) interface](#bluetooth-ble-interface)) and the optional `/log.txt`. The partition is formatted automatically on first boot.
+`partitions.csv` splits the 16 MB flash into two 2 MB OTA app slots (the firmware is about 1.26 MB as of v9) and an 11.875 MB LittleFS data partition for `/data.csv`, `/data.offset`, `/data.gen` (the data file's ID, see [Bluetooth (BLE) interface](#bluetooth-ble-interface)) and the optional `/log.txt`. The partition is formatted automatically on first boot.
 
-The firmware stops writing rows when less than 32 KB of free space is left, logs a "Storage full" message once, and carries on printing rows to Serial. Logging resumes once a home sync deletes the fully uploaded data file.
+The firmware stops writing rows when less than 32 KB of free space is left, logs a "Storage full" message once, and carries on printing rows to Serial. Logging resumes once a sync (home WiFi or the phone page) deletes the fully uploaded data file.
 
 Changing `partitions.csv` moves the data partition, so flash the board over serial (not OTA) after any partition change and expect existing logs to be lost.
 
@@ -93,7 +93,7 @@ There's no USB recovery path in normal use, so a new image has to prove it still
 
 The firmware confirms a new image only once **a client has loaded the dashboard (or `/data` / `/status`), or the web page has written `pair` over a paired Bluetooth link, and it has been up for 30 seconds**. (The page does that automatically whenever it connects to firmware that's still `pending-verify`.) If that hasn't happened within **15 minutes** of boot — because the image crashes, hangs, or the access point doesn't come up — it rolls itself back. The home Drive sync is held off while an image is unconfirmed, so it can't take the AP down during that window.
 
-**So after every OTA: rejoin `ZEVA CAN` and open `http://10.1.1.1` within 15 minutes**, and keep it open for at least 30 seconds after boot. The status line under the heading shows:
+**So after every OTA, reach the logger within 15 minutes:** either rejoin `ZEVA CAN` and open `http://10.1.1.1` (keep it open for at least 30 seconds after boot), or connect from the web page over Bluetooth, which confirms it automatically (after a Bluetooth update the page reconnects by itself). The status line under the heading shows:
 
 | Field | Meaning |
 |---|---|
@@ -145,7 +145,7 @@ timestamp,packV,packI,cell1,cell2,...,cellN
 - a brand-new `/data.csv` is created at boot with a placeholder-width header (`cell1..cell192`, the maximum possible across `MAX_BMS_MODULES` × 12 cells/module) so the file exists immediately even with no CAN bus connected. The moment the first real CAN row is logged, that header is discarded and rewritten to the actual cell count from that row (`cell1..cellN`) — safe because at that point the file still contains nothing but the placeholder header itself, no real rows yet. This trim only ever happens once per boot, and only for a file setup() genuinely created fresh; resuming an existing `/data.csv` (from an earlier boot this session, or an unsynced backlog) leaves its already-real header untouched (see `openDataFile()` / `trimDataFileHeaderIfNeeded()`)
 
 ## Bluetooth (BLE) interface
-The logger advertises as `ZEVA CAN` over Bluetooth LE (NimBLE, one connection at a time) so a phone can talk to it with no WiFi involved — the groundwork for replacing the home-WiFi Drive sync with a web page on GitHub Pages, opened in a Web Bluetooth browser such as **Bluefy** on iPhone (iOS Safari doesn't support Web Bluetooth). It runs alongside the access point, OTA and home sync.
+The logger advertises as `ZEVA CAN` over Bluetooth LE (NimBLE, one connection at a time) so a phone can talk to it with no WiFi involved, through a web page on GitHub Pages opened in a Web Bluetooth browser such as **Bluefy** on iPhone (iOS Safari doesn't support Web Bluetooth). It runs alongside the access point, WiFi OTA and home sync, which are kept as fallbacks for now; the plan is to remove them once the Bluetooth sync and updates have proven themselves on the bike.
 
 ### The web page (`docs/`)
 [`docs/index.html`](docs/index.html) is served by GitHub Pages at `https://soyachips.github.io/ZEVA_CAN_Logger/` (Settings > Pages: deploy from branch `main`, folder `/docs`). Open it in **Bluefy** and tap **Connect**. It sets the logger's clock from the phone, shows status and live cell voltages, and has:
@@ -202,7 +202,10 @@ A single evergreen text file in flash storage that mirrors boot, WiFi/NTP, and u
 ## Known limitations
 - The Google Drive upload connection doesn't validate the server's TLS certificate (`setInsecure()`), so it's not protected against a MITM on that connection.
 - The access point is always on (apart from idle syncs), which adds roughly 100 mA of draw compared with the radio being off.
-- Flash storage is limited to about 11.8 MB. If the vehicle runs for long stretches without a home sync, logging pauses once storage is full and those rows are lost (see [Flash storage](#flash-storage)).
+- Flash storage is limited to about 11.8 MB. If the vehicle runs for long stretches without a sync (home WiFi or the phone page), logging pauses once storage is full and those rows are lost (see [Flash storage](#flash-storage)).
+- The phone page needs a Web Bluetooth browser — Bluefy on iPhone, since no iOS browser engine supports it — and its Apps Script URL lives only in that browser's storage, so it has to be re-entered if Bluefy's website data is cleared.
+- The Bluetooth sync has only been tested on the bench (no rows to upload); a sync of real rows, and one while charging (logging and streaming at the same time), are still to be checked on the bike.
+- If the phone loses the connection between an upload and its confirmation, that one ~256 KB piece is sent to Drive again next time (duplicate rows, never a gap).
 - **WiFi needs a meaningful amount of free heap to initialize, and it competes directly with the idle sync's chunked read for that same memory.** This was the root cause behind a long chain of "impossible" allocation failures during development, where the reported largest free block was repeatedly bigger than the request that had just failed — reading as much of the backlog as would fit in RAM (196KB in one case) left too little heap for `WiFi.mode(WIFI_STA)` to spawn its own task afterward (`wifi:create wifi task: failed to create task`), which is a distinct failure from anything actually wrong with the read itself. `MAX_BATCH_BYTES` (see Idle-triggered Drive sync) now caps how much a sync ever holds in RAM specifically to leave WiFi enough room, regardless of how much more the heap could technically provide in the moment.
 - A batch spanning more than one chunk can duplicate rows on Drive if WiFi drops partway through uploading it — see the duplicate-row caveat in Idle-triggered Drive sync. Bounded to at most one batch's worth of data since the offset mechanism was added, rather than a whole unsynced backlog.
 - A big enough backlog syncs as a sequence of batches within one parked visit (see Idle-triggered Drive sync), which blocks CAN reception for as long as that takes — by design, given every CAN update is logged and nothing is throttled. If the visit ends before the backlog finishes (WiFi drops, upload fails, `MAX_BATCHES_PER_SESSION` safety backstop hit), the remainder resumes on the next idle period rather than being lost.
