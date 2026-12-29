@@ -87,6 +87,8 @@
   <section class="card" id="statusCard" hidden>
     <h2>Status</h2>
     <dl>
+      <dt>Bike</dt><dd id="sBike">–</dd>
+      <dt>12V battery</dt><dd id="sAux">–</dd>
       <dt>Firmware</dt><dd id="sFw">–</dd>
       <dt>Logger clock</dt><dd id="sClock">–</dd>
       <dt>Logging</dt><dd id="sLog">–</dd>
@@ -172,6 +174,14 @@ const STREAM_ABORTED = 0xFFFFFFFF;
 const STATUS_POLL_MS = 2000;
 const UPLOAD_CHUNK_BYTES = 256 * 1024; // per Apps Script request, split at row boundaries
 const URL_KEY = 'zevaUploadUrl';
+// From ZEVA "CAN bus protocol for EVMS3" rev 1.1 (Broadcast Status, ID 30)
+const EVMS_STATES = ['Idle', 'Precharging', 'Running', 'Charging', 'Stopped', 'Setup'];
+const EVMS_ERRORS = {
+  1: 'Corrupt settings', 2: 'Overcurrent warning', 3: 'Overcurrent shutdown', 4: 'Low cell warning',
+  5: 'BMS shutdown', 6: 'High cell warning', 7: 'BMS ended charge', 8: 'BMS over-temp',
+  9: 'BMS under-temp', 10: 'Low SoC warning', 11: 'Overtemperature', 12: 'Isolation error',
+  13: 'Low 12V', 14: 'Precharge failed', 15: 'Contactor switch error', 16: 'CAN error',
+};
 
 const $ = id => document.getElementById(id);
 let device = null;
@@ -371,6 +381,18 @@ function showStatus(s) {
   // using a cached copy of an older layout (see BLE_GATT_LAYOUT_VERSION).
   const fw = parseInt(s.fw, 10) || 0;
   $('staleGatt').hidden = !((fw >= 6 && !ch.commit) || (fw >= 7 && !ch.ota));
+  if (s.evms === undefined) {
+    $('sBike').textContent = 'Needs firmware v10';
+    $('sAux').textContent = '–';
+  } else if (s.evms < 0) {
+    $('sBike').textContent = 'No EVMS data';
+    $('sAux').textContent = '–';
+  } else {
+    const err = s.evmsErr ? ` · ${EVMS_ERRORS[s.evmsErr] || `error ${s.evmsErr}`}` : '';
+    $('sBike').textContent = (EVMS_STATES[s.evms] || `state ${s.evms}`) + err;
+    $('sBike').className = s.evmsErr ? 'warn' : '';
+    $('sAux').textContent = s.aux ? `${(s.aux / 10).toFixed(1)} V` : '–';
+  }
   $('sFw').textContent = `v${s.fw} · ${s.ota}`;
   if (s.time) {
     const drift = Math.round(s.now - Date.now() / 1000);

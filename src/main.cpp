@@ -21,7 +21,7 @@
 // --- FIRMWARE VERSION ---
 // Bump on every OTA so the dashboard shows which image is actually running.
 // The build timestamp distinguishes rebuilds even if the version isn't bumped.
-static const char *FW_VERSION = "9";
+static const char *FW_VERSION = "10";
 static const char *FW_BUILD = __DATE__ " " __TIME__;
 
 // --- NETWORK CREDENTIAL MANAGEMENT ---
@@ -336,6 +336,25 @@ static bool haveBmsCellCounts = false;
 // EVMS-level values
 static int packVoltage = 0;     // raw ZEVA value in tenths of a volt
 static long packCurrent = 0;    // raw current in milliamps after offset correction
+
+// EVMS state, from byte 0 of its 4 Hz Broadcast Status packet (ID 30, see
+// the ZEVA "CAN bus protocol for EVMS3" doc, rev 1.1): low 3 bits are the
+// status, top 5 bits the pending error code. Used to tell riding from
+// charging. Treated as unknown if no status packet for EVMS_STATUS_STALE_MS.
+enum EvmsStatus : uint8_t {
+	EVMS_IDLE = 0, EVMS_PRECHARGING = 1, EVMS_RUNNING = 2, EVMS_CHARGING = 3,
+	EVMS_STOPPED = 4, EVMS_SETUP = 5, EVMS_UNKNOWN = 0xFF,
+};
+static const uint32_t EVMS_STATUS_STALE_MS = 3000;
+static uint8_t evmsStatusRaw = EVMS_UNKNOWN;
+static uint8_t evmsError = 0;
+static uint8_t evmsAuxVoltage = 0; // 12V / aux battery, 0.1 V resolution
+static uint32_t evmsStatusMs = 0;
+
+static uint8_t evmsStatus() {
+	if (evmsStatusRaw == EVMS_UNKNOWN || millis() - evmsStatusMs > EVMS_STATUS_STALE_MS) return EVMS_UNKNOWN;
+	return evmsStatusRaw;
+}
 
 // Sensor noise/offset means packCurrent will rarely read exactly 0 at rest;
 // treat anything within this deadband as idle. Tune to your current sensor's
@@ -808,41 +827,140 @@ static void writeLogHeader(File &file, int totalCellCount) {
 	file.println();
 }
 
-void printPackVoltages(uint32_t timestamp) {
-	time_t rawTime = (time_t)timestamp;
+// --- LOGGING RATE ---
+// The BMS modules report one at a time, so a complete pack snapshot is ready
+// ~30 times a second — and before v10 each one became a row (~19 MB/hour,
+// filling flash in ~36 minutes). Most of those rows were exact repeats or
+// differed only by ±1 mV cell noise, while pack voltage and current (what
+// shows sag under load) only update a few times a second. So incoming data
+// now just updates the latest values, and logScheduler() decides when a row
+// is worth writing:
+//   Riding (EVMS Running): a row when something has really changed — pack
+//     voltage or current at logged precision, the cell count, or any cell by
+//     CELL_CHANGE_MV or more since the last row *written* (so slow drift
+//     still shows) — at most every RIDE_MIN_INTERVAL_MS (the EVMS's 4 Hz
+//     broadcast rate), plus a heartbeat row every RIDE_HEARTBEAT_MS so a gap
+//     in the data always means the logger wasn't logging.
+//   Charging (EVMS Charging): one row every CHARGE_INTERVAL_MS.
+//   Any other EVMS state, or no EVMS status: the original rule — riding
+//     rate, but only while current is outside the idle deadband.
+// No rows at all (not even heartbeats) once pack data is PACK_DATA_STALE_MS
+// old, so stale values are never written as if they were current.
+static const uint32_t RIDE_MIN_INTERVAL_MS = 250;
+static const uint32_t RIDE_HEARTBEAT_MS = 5000;
+static const uint32_t CHARGE_INTERVAL_MS = 30000;
+static const uint16_t CELL_CHANGE_MV = 2;
+static const uint32_t PACK_DATA_STALE_MS = 3000;
+
+static bool havePackData = false;   // a complete snapshot has arrived at least once
+static uint32_t lastPackDataMs = 0;
+static bool haveLastRow = false;
+static uint32_t lastRowMs = 0;
+static int lastRowPackV = 0;
+static long lastRowPackITenths = 0;
+static int lastRowCellCount = -1;
+static uint16_t lastRowCells[MAX_TOTAL_CELL_COUNT];
+
+enum LogMode { LOG_OFF, LOG_RIDING, LOG_CHARGING };
+
+static LogMode currentLogMode() {
+	uint8_t s = evmsStatus();
+	if (s == EVMS_CHARGING) return LOG_CHARGING;
+	if (s == EVMS_RUNNING) return LOG_RIDING;
+	return isPackIdle() ? LOG_OFF : LOG_RIDING;
+}
+
+// Current at the precision it's logged (0.1 A, rounded half away from zero)
+static long currentTenthsOfAmp(long milliamps) {
+	long absTenths = (labs(milliamps) + 50) / 100;
+	return milliamps < 0 ? -absTenths : absTenths;
+}
+
+// Fills `cells` (up to MAX_TOTAL_CELL_COUNT) and returns the count
+static int collectCells(uint16_t *cells) {
+	int count = 0;
+	for (int m = 0; m < MAX_BMS_MODULES; ++m) {
+		uint8_t used = getModuleCellCount(m);
+		for (int c = 0; c < used && count < MAX_TOTAL_CELL_COUNT; ++c) {
+			cells[count++] = bmsModules[m].volts[c];
+		}
+	}
+	return count;
+}
+
+static bool packChangedSinceLastRow(const uint16_t *cells, int cellCount) {
+	if (!haveLastRow) return true;
+	if (packVoltage != lastRowPackV) return true;
+	if (currentTenthsOfAmp(packCurrent) != lastRowPackITenths) return true;
+	if (cellCount != lastRowCellCount) return true;
+	for (int i = 0; i < cellCount; ++i) {
+		int diff = (int)cells[i] - (int)lastRowCells[i];
+		if (diff >= CELL_CHANGE_MV || diff <= -(int)CELL_CHANGE_MV) return true;
+	}
+	return false;
+}
+
+// Writes one row of the latest values: to Serial always, and to flash once
+// the clock is set. Timestamps carry milliseconds, since riding rows can be
+// as close as 250 ms apart.
+static void writePackRow(const uint16_t *cells, int cellCount) {
+	struct timeval tv;
+	gettimeofday(&tv, nullptr);
+	time_t rawTime = tv.tv_sec;
 	struct tm timeinfo;
 	localtime_r(&rawTime, &timeinfo);
-	char timeStr[24];
-	strftime(timeStr, sizeof(timeStr), "%Y-%m-%d %H:%M:%S", &timeinfo);
+	char timeStr[32];
+	size_t n = strftime(timeStr, sizeof(timeStr), "%Y-%m-%d %H:%M:%S", &timeinfo);
+	snprintf(timeStr + n, sizeof(timeStr) - n, ".%03d", (int)(tv.tv_usec / 1000));
 
 	char buffer[2048];
 	int len = snprintf(buffer, sizeof(buffer), "%s", timeStr);
 	appendPackVoltageValue(buffer, sizeof(buffer), len, packVoltage);
 	appendPackCurrentValue(buffer, sizeof(buffer), len, packCurrent);
-
-	int totalCellCount = 0;
-	for (int m = 0; m < MAX_BMS_MODULES; ++m) {
-		uint8_t used = getModuleCellCount(m);
-		for (int c = 0; c < used; ++c) {
-			appendCellVoltageValue(buffer, sizeof(buffer), len, bmsModules[m].volts[c]);
-			totalCellCount++;
-		}
+	for (int i = 0; i < cellCount; ++i) {
+		appendCellVoltageValue(buffer, sizeof(buffer), len, cells[i]);
 	}
 
 	// Always output to the Serial Terminal for instant debugging
 	Serial.println(buffer);
 
-	// ONLY write to flash if the clock is synced (timestamps are wall-clock
-	// based) and current is outside the idle deadband (charging or discharging)
-	if (fsMounted && timeSynced && !isPackIdle() && storageHasRoom()) {
-		trimDataFileHeaderIfNeeded(totalCellCount);
-		if (openDataFile(totalCellCount)) {
+	// Only write to flash once the clock is set (timestamps are wall-clock based)
+	if (fsMounted && timeSynced && storageHasRoom()) {
+		trimDataFileHeaderIfNeeded(cellCount);
+		if (openDataFile(cellCount)) {
 			logFile.println(buffer);
 			logFile.flush(); // Safely saves data to the flash sector
 		} else {
 			DebugLog.println("Failed to open data file.");
 		}
 	}
+
+	haveLastRow = true;
+	lastRowMs = millis();
+	lastRowPackV = packVoltage;
+	lastRowPackITenths = currentTenthsOfAmp(packCurrent);
+	lastRowCellCount = cellCount;
+	memcpy(lastRowCells, cells, sizeof(uint16_t) * cellCount);
+}
+
+// Call every loop(): writes a row when one is due (see LOGGING RATE above)
+static void logScheduler() {
+	if (!havePackData || millis() - lastPackDataMs > PACK_DATA_STALE_MS) return;
+	LogMode mode = currentLogMode();
+	if (mode == LOG_OFF) return;
+
+	uint32_t sinceLastRow = millis() - lastRowMs;
+	uint16_t cells[MAX_TOTAL_CELL_COUNT];
+	int cellCount = collectCells(cells);
+
+	bool due;
+	if (mode == LOG_CHARGING) {
+		due = !haveLastRow || sinceLastRow >= CHARGE_INTERVAL_MS;
+	} else {
+		if (haveLastRow && sinceLastRow < RIDE_MIN_INTERVAL_MS) return;
+		due = !haveLastRow || sinceLastRow >= RIDE_HEARTBEAT_MS || packChangedSinceLastRow(cells, cellCount);
+	}
+	if (due) writePackRow(cells, cellCount);
 }
 
 bool setupCAN() {
@@ -1261,17 +1379,18 @@ static void bleUpdateStatus() {
 	size_t fileSize = dataFileSize();
 	size_t fsFree = fsMounted ? LittleFS.totalBytes() - LittleFS.usedBytes() : 0;
 
-	char json[320];
+	char json[384];
 	int len = snprintf(json, sizeof(json),
 		"{\"fw\":\"%s\",\"ota\":\"%s\",\"time\":%s,\"now\":%ld,\"log\":%s,"
 		"\"gen\":%u,\"file\":%u,\"synced\":%u,\"fsFree\":%u,\"heap\":%u,\"minHeap\":%u,"
-		"\"up\":%lu,\"xfer\":%s,\"mtu\":%u,\"upd\":%u}",
+		"\"up\":%lu,\"xfer\":%s,\"mtu\":%u,\"upd\":%u,\"evms\":%d,\"evmsErr\":%u,\"aux\":%u}",
 		FW_VERSION, otaRunningStateName(), timeSynced ? "true" : "false",
 		(long)time(nullptr), logFile ? "true" : "false",
 		(unsigned)dataFileGen, (unsigned)fileSize, (unsigned)readSyncOffset(), (unsigned)fsFree,
 		(unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
 		(unsigned long)(millis() / 1000), bleXfer.active ? "true" : "false",
-		(unsigned)blePeerMtu, (unsigned)bleOtaState);
+		(unsigned)blePeerMtu, (unsigned)bleOtaState,
+		evmsStatus() == EVMS_UNKNOWN ? -1 : (int)evmsStatus(), (unsigned)evmsError, (unsigned)evmsAuxVoltage);
 	if (len > 0 && len < (int)sizeof(json)) {
 		bleStatusChr->setValue((uint8_t *)json, (size_t)len);
 	}
@@ -1853,7 +1972,9 @@ void processBmsMessage(uint32_t packetId, const uint8_t data[8], size_t length) 
 	if (state.seen[0] && state.seen[1] && state.seen[2] && state.seen[3]) {
 		moduleReady[moduleId] = true;
 		if (readyPackIsContiguous()) {
-			printPackVoltages((uint32_t)time(nullptr));
+			// A complete snapshot: logScheduler() decides whether it's a row
+			havePackData = true;
+			lastPackDataMs = millis();
 			clearReadyModules();
 		}
 	}
@@ -1863,9 +1984,18 @@ void processBmsMessage(uint32_t packetId, const uint8_t data[8], size_t length) 
 	// Handle EVMS/core messages (IDs below BMS_BASE_ID)
 	switch (packetId) {
 		case CORE_BROADCAST_STATUS:
+			// Byte 0: error code (top 5 bits) + status (low 3 bits)
+			if (length >= 1) {
+				evmsStatusRaw = data[0] & 0x07;
+				evmsError = data[0] >> 3;
+				evmsStatusMs = millis();
+			}
 			// Pack voltage is stored in bytes 3..4 (big-endian) per ZEVA EVMS
 			if (length >= 5) {
 				packVoltage = (int(data[3]) << 8) | data[4];
+			}
+			if (length >= 6) {
+				evmsAuxVoltage = data[5];
 			}
 			break;
 		case CORE_SEND_CELL_NUMS:
@@ -2169,6 +2299,7 @@ void loop() {
 			processBmsMessage(message.identifier, message.data, message.data_length_code);
 		}
 	}
+	logScheduler();
 
 	// Serve dashboard / OTA requests from access point clients
 	server.handleClient();

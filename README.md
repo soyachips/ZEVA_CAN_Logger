@@ -5,8 +5,8 @@ An ESP32-S3-based logger for ZEVA BMS CAN data. It listens for ZEVA BMS packets 
 ## Current behavior
 - uses ESP32 TWAI (native CAN) on pins `TX=IO12`, `RX=IO14` at 250 kbps
 - listens for 29-bit ZEVA BMS packet IDs starting at decimal `300`, plus core EVMS broadcasts (pack voltage/current, per-module cell counts)
-- merges module data into a single contiguous pack row per print/log cycle
-- logs to a single file (`/data.csv`) on a LittleFS partition in internal flash, only once the clock has been set this boot (by NTP over home WiFi, or by a phone over BLE) and pack current is non-zero (charging or discharging) — idle rows and rows from unsynced sessions are still printed to Serial but not written to flash
+- merges module data into a single contiguous pack snapshot, and writes a row only when it's worth it: while riding (EVMS Running), when something has really changed, at most 4 rows a second plus a heartbeat every 5 s; while charging (EVMS Charging), one row every 30 s — see [Logging rate](#logging-rate)
+- logs to a single file (`/data.csv`) on a LittleFS partition in internal flash, only once the clock has been set this boot (by NTP over home WiFi, or by a phone over BLE) — rows from unsynced sessions are still printed to Serial but not written to flash
 - if flash storage fills up (about 11.8 MB usable), logging pauses until the next sync (home WiFi or the phone page) clears the file — see [Flash storage](#flash-storage)
 - the local file is deleted only once its contents are *fully* synced to Drive, so the next row logged starts a fresh file — a backlog too big to sync in one pass instead makes incremental progress via a persistent byte offset — see [Idle-triggered Drive sync](#idle-triggered-drive-sync)
 - hosts a WiFi access point (`ZEVA CAN`, device at `10.1.1.1`) serving a live dashboard (voltage/current + per-cell trend charts), plus firmware OTA updates at `/update` via ElegantOTA, with automatic rollback if a new image isn't confirmed — see [Flashing firmware over WiFi (OTA)](#flashing-firmware-over-wifi-ota)
@@ -133,11 +133,24 @@ This only runs once per idle period (it resets the next time current leaves the 
 
 `CURRENT_IDLE_THRESHOLD_MA` defaults to 500 mA; tune it once you have the real current sensor connected and can see its actual noise floor at rest.
 
+## Logging rate
+The BMS modules report one at a time, so a complete pack snapshot is ready about 30 times a second. Before firmware v10 each one became a row: about **19 MB per hour**, enough to fill the flash in roughly 36 minutes. Analysis of a real ride showed about 60% of those rows were exact repeats of the previous one, a third of cell changes were ±1 mV noise, and pack voltage and current (which show sag under load) only update a few times a second.
+
+From v10, incoming data just updates the latest values, and `logScheduler()` in `src/main.cpp` decides when to write a row, based on the EVMS state from its status broadcast (see [Bluetooth (BLE) interface](#bluetooth-ble-interface) for how it's decoded):
+
+| EVMS state | Rule |
+|---|---|
+| Running (riding) | A row when something has really changed — pack voltage or current at its logged precision, the cell count, or any cell by **2 mV** or more since the last row *written* (so slow drift still shows, noise doesn't) — at most every **250 ms** (the EVMS's 4 Hz broadcast rate). Plus a **heartbeat** row every **5 s** even when nothing changed, so a gap in the data always means the logger wasn't logging, and flat stretches plot as flat |
+| Charging | One row every **30 s** (cell voltages change over minutes) |
+| Idle, Precharging, Stopped, Setup, or no EVMS status | The original rule: riding rate, but only while current is outside the idle deadband |
+
+No rows are written at all — not even heartbeats — once pack data is more than 3 s old, so stale values are never recorded as if current. Replaying that real ride through these rules gave 2.8 rows/s instead of 31, about **1.9 MB per hour** (11× smaller) with every pack voltage and current update still recorded; a 6-hour charge is roughly 0.1 MB. The constants (`RIDE_MIN_INTERVAL_MS`, `RIDE_HEARTBEAT_MS`, `CHARGE_INTERVAL_MS`, `CELL_CHANGE_MV`, `PACK_DATA_STALE_MS`) are at the top of that section of the code.
+
 ## CSV data file format (`/data.csv` locally, appended into a persistent file on Drive)
 ```
 timestamp,packV,packI,cell1,cell2,...,cellN
 ```
-- `timestamp`: local wall-clock date/time, formatted `YYYY-MM-DD HH:MM:SS`. Rows are only ever written once the clock has been set that boot, by NTP or by a phone over BLE (see Boot sequence), so this is always a real, human-readable value — safe to sort/plot across multiple sessions without the timestamp resetting or losing meaning
+- `timestamp`: local wall-clock date/time, formatted `YYYY-MM-DD HH:MM:SS.mmm` (milliseconds from firmware v10, since riding rows can be 250 ms apart; earlier firmware wrote whole seconds, so older rows on Drive have no `.mmm`). Rows are only ever written once the clock has been set that boot, by NTP or by a phone over BLE (see Boot sequence), so this is always a real, human-readable value — safe to sort/plot across multiple sessions without the timestamp resetting or losing meaning
 - `packV`: pack voltage in volts (raw ZEVA value is in tenths of a volt)
 - `packI`: pack current in amps, rounded to 0.1 A (raw ZEVA current is a signed 24-bit value offset by 8,388,608)
 - `cellN`: individual cell voltage in volts to 3 decimal places (raw ZEVA cell voltage is in millivolts); the number of cell columns in a given row depends on how many modules/cells are actually active, not a fixed count
@@ -163,7 +176,7 @@ Service `e7a10000-3c5b-4f8e-9d21-6b0f2a9c4d17`:
 
 | Characteristic | UUID | Properties | Contents |
 |---|---|---|---|
-| Status | `e7a10001-…` | read | JSON, refreshed every second: `fw`, `ota` (OTA state), `time` (clock set?), `now` (Unix time), `log` (data file open?), `gen` (data file ID, 0 = no file), `file` (data file size), `synced` (sync offset), `fsFree`, `heap`, `minHeap`, `up` (seconds), `xfer` (stream running?) |
+| Status | `e7a10001-…` | read | JSON, refreshed every second: `fw`, `ota` (OTA state), `time` (clock set?), `now` (Unix time), `log` (data file open?), `gen` (data file ID, 0 = no file), `file` (data file size), `synced` (sync offset), `fsFree`, `heap`, `minHeap`, `up` (seconds), `xfer` (stream running?), `mtu`, `upd` (firmware-update state), and from v10 `evms` (EVMS state: 0 Idle, 1 Precharging, 2 Running, 3 Charging, 4 Stopped, 5 Setup, −1 no EVMS status for 3 s), `evmsErr` (EVMS error code, 0 = none) and `aux` (12V battery, 0.1 V) — decoded from byte 0 and byte 5 of the EVMS's 4 Hz Broadcast Status packet (ID 30) per ZEVA's *CAN bus protocol for EVMS3*, rev 1.1 |
 | Control | `e7a10002-…` | write | UTF-8 text commands: `time <unix seconds UTC>` sets the clock (and starts logging if it wasn't already); `get <byte offset> [gen]` streams `/data.csv` from that offset on Data — with `gen`, it's refused (aborted) if the file has been replaced since; `stop` cancels a stream |
 | Data | `e7a10003-…` | notify | File stream packets: 4-byte little-endian file offset, then the bytes at that offset. A packet with no bytes and offset equal to the file size marks the end; offset `0xFFFFFFFF` means the stream was aborted (phone disconnected, a home sync started, the file was recreated, or `gen` didn't match) |
 | Commit | `e7a10005-…` | write, **paired only** | UTF-8 text: `pair` (no-op, used to trigger pairing up front); `ack <gen> <offset>` — everything before `offset` is safely on Drive: moves the shared sync offset forward, or deletes the file when `offset` is its full size. Ignored if `gen` doesn't match or `offset` is past the end. Requires an encrypted, passkey-authenticated (bonded) link, enforced by NimBLE. Also `ota begin <size> <sha256 hex>`, `ota end`, `ota abort` (see Firmware update over Bluetooth) |
