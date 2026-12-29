@@ -10,8 +10,10 @@
 #include <esp_timer.h>
 #include <sys/time.h>
 #include <NimBLEDevice.h>
+#include "nimble/nimble/host/services/gatt/include/services/gatt/ble_svc_gatt.h" // ble_svc_gatt_changed()
 #include <Update.h>
 #include <mbedtls/sha256.h>
+#include <Preferences.h>
 
 #include "secrets.h"
 #include "chartjs_gz.h"
@@ -19,7 +21,7 @@
 // --- FIRMWARE VERSION ---
 // Bump on every OTA so the dashboard shows which image is actually running.
 // The build timestamp distinguishes rebuilds even if the version isn't bumped.
-static const char *FW_VERSION = "7";
+static const char *FW_VERSION = "9";
 static const char *FW_BUILD = __DATE__ " " __TIME__;
 
 // --- NETWORK CREDENTIAL MANAGEMENT ---
@@ -981,6 +983,22 @@ static volatile bool bleConnectEvent = false;
 static volatile bool bleDisconnectEvent = false;
 static volatile int bleAuthEvent = 0; // 1 = paired/encrypted, -1 = pairing failed
 
+// --- GATT layout version ---
+// iOS caches a bonded device's services and characteristics and only
+// rediscovers them when told the layout changed. NimBLE only says so for
+// changes made while running, not for new firmware that boots with a
+// different layout — so a phone paired with older firmware wouldn't see
+// newly added characteristics until "Forget This Device".
+//
+// BUMP THIS whenever a service or characteristic is added, removed or
+// changes properties. When the stored value differs, the logger sends a
+// Service Changed indication the next time a bonded phone reconnects with
+// encryption, then stores the new value.
+// 2 = v7: Status, Control, Data, Live, Commit, OTA
+// 3 = v9: OTA also accepts write-without-response
+static const uint32_t BLE_GATT_LAYOUT_VERSION = 3;
+static bool bleGattLayoutChanged = false;
+
 class BleServerCallbacks : public NimBLEServerCallbacks {
 	void onConnect(NimBLEServer *server, ble_gap_conn_desc *desc) override {
 		bleConnHandle = desc->conn_handle;
@@ -988,8 +1006,13 @@ class BleServerCallbacks : public NimBLEServerCallbacks {
 		bleLiveSubscribed = false;
 		bleConnected = true;
 		bleConnectEvent = true;
-		// Ask for a 15-30 ms connection interval (iOS's fastest) for throughput
-		server->updateConnParams(desc->conn_handle, 12, 24, 0, 400);
+		// Ask for a fixed 15 ms connection interval — iOS's fastest, and allowed
+		// by Apple's rules when min == max == 15 ms — plus the 2M radio PHY
+		// where the phone supports it. Both are requests; iOS decides.
+		server->updateConnParams(desc->conn_handle, 12, 12, 0, 400);
+		ble_gap_set_prefered_le_phy(desc->conn_handle,
+			BLE_GAP_LE_PHY_1M_MASK | BLE_GAP_LE_PHY_2M_MASK,
+			BLE_GAP_LE_PHY_1M_MASK | BLE_GAP_LE_PHY_2M_MASK, 0);
 	}
 	void onDisconnect(NimBLEServer *server, ble_gap_conn_desc *desc) override {
 		bleConnected = false;
@@ -1036,12 +1059,17 @@ class BleLiveCallbacks : public NimBLECharacteristicCallbacks {
 };
 
 // --- Firmware update over BLE: state shared with the NimBLE task ---
-// The phone writes [u32 offset][bytes] packets (with response) to the OTA
-// characteristic. The callback only copies each one into a queue; loop()
-// writes them to flash (see bleOtaLoop()). The phone sends a bounded window
-// of packets, then waits for a progress notification before sending more, so
-// the queue can't overflow even while flash erases stall loop() — if it ever
-// does, the update fails cleanly rather than silently skipping data.
+// The phone writes [u32 offset][bytes] packets to the OTA characteristic —
+// without response (fast) where it can, so several go out per connection
+// interval. The callback only copies each one into a queue; loop() writes
+// them to flash (see bleOtaLoop()). The phone sends a bounded window, then
+// waits for a progress notification.
+//
+// Only the packet at exactly the next expected offset is ever accepted, so
+// the image can't be assembled wrong. Anything else — a packet iOS dropped
+// from a burst, a queue overflow during a flash erase, a duplicate — is just
+// discarded, and the progress notification tells the phone where to resend
+// from (go-back-N). The SHA-256 check at the end backs that up.
 enum BleOtaState : uint8_t { OTA_IDLE = 0, OTA_RECEIVING = 1, OTA_VERIFYING = 2, OTA_DONE = 3, OTA_FAILED = 4 };
 enum BleOtaError : uint8_t {
 	OTA_ERR_NONE = 0, OTA_ERR_BEGIN = 1, OTA_ERR_SEQUENCE = 2, OTA_ERR_OVERFLOW = 3, OTA_ERR_WRITE = 4,
@@ -1053,10 +1081,10 @@ struct BleOtaChunk {
 	uint16_t len;
 	uint8_t data[BLE_MAX_VALUE_LEN];
 };
-static const int BLE_OTA_QUEUE_DEPTH = 24;            // the page's window is 12 packets
+static const int BLE_OTA_QUEUE_DEPTH = 48;            // the page's window is 32 packets (~12 KB of RAM)
 static const uint32_t BLE_OTA_IDLE_TIMEOUT_MS = 30000;
 static QueueHandle_t bleOtaQueue = nullptr;
-static volatile bool bleOtaOverflow = false;
+static volatile uint32_t bleOtaQueueDrops = 0;       // packets dropped because the queue was full
 static volatile BleOtaState bleOtaState = OTA_IDLE;
 static NimBLECharacteristic *bleOtaChr = nullptr;
 
@@ -1065,16 +1093,14 @@ class BleOtaCallbacks : public NimBLECharacteristicCallbacks {
 	void onWrite(NimBLECharacteristic *chr, ble_gap_conn_desc *desc) override {
 		if (bleOtaState != OTA_RECEIVING) return;
 		NimBLEAttValue value = chr->getValue();
-		if (value.length() <= 4 || value.length() > 4 + BLE_MAX_VALUE_LEN) {
-			bleOtaOverflow = true; // malformed: fail rather than guess
-			return;
-		}
+		if (value.length() <= 4 || value.length() > 4 + BLE_MAX_VALUE_LEN) return; // malformed: ignore
 		BleOtaChunk chunk;
 		const uint8_t *p = value.data();
 		chunk.offset = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 		chunk.len = value.length() - 4;
 		memcpy(chunk.data, p + 4, chunk.len);
-		if (xQueueSend(bleOtaQueue, &chunk, 0) != pdTRUE) bleOtaOverflow = true;
+		// Full: drop it; the phone resends from the reported offset
+		if (xQueueSend(bleOtaQueue, &chunk, 0) != pdTRUE) bleOtaQueueDrops++;
 	}
 };
 
@@ -1287,6 +1313,8 @@ static struct {
 	BleOtaError error;
 	size_t size;
 	size_t received;
+	size_t lastSeenEnd;   // end offset of the last packet looked at, accepted or not
+	uint32_t discarded;   // packets dropped as out of sequence (for the log)
 	uint8_t expectedHash[32];
 	mbedtls_sha256_context sha;
 	bool shaActive;
@@ -1317,11 +1345,15 @@ static void bleOtaFail(BleOtaError error, const char *why) {
 }
 
 // Progress notification: [u32 bytes received][u8 state][u8 error]
+// [u32 end of the last packet looked at]. When that last field has reached
+// the end of the phone's window but "received" hasn't, a packet went missing
+// and the phone resends from "received".
 static void bleOtaNotify() {
-	uint8_t pkt[6];
+	uint8_t pkt[10];
 	putLE32(pkt, (uint32_t)bleOta.received);
 	pkt[4] = (uint8_t)bleOtaState;
 	pkt[5] = (uint8_t)bleOta.error;
+	putLE32(pkt + 6, (uint32_t)bleOta.lastSeenEnd);
 	if (bleNotify(bleOtaChr, pkt, sizeof(pkt))) {
 		bleOta.notifyPending = false;
 		bleOta.lastNotifyMs = millis();
@@ -1346,6 +1378,8 @@ static void bleOtaBegin(size_t size, const char *hashHex) {
 	bleOta.error = OTA_ERR_NONE;
 	bleOta.size = size;
 	bleOta.received = 0;
+	bleOta.lastSeenEnd = 0;
+	bleOta.discarded = 0;
 	bleOta.restartAtMs = 0;
 
 	// Writing the other slot would destroy the only image to roll back to
@@ -1366,7 +1400,7 @@ static void bleOtaBegin(size_t size, const char *hashHex) {
 	bleAbortTransfer();
 	bleXfer.abortPending = false;
 	xQueueReset(bleOtaQueue);
-	bleOtaOverflow = false;
+	bleOtaQueueDrops = 0;
 	if (!Update.begin(size)) {
 		bleOtaFail(OTA_ERR_BEGIN, Update.errorString());
 		return;
@@ -1404,7 +1438,8 @@ static void bleOtaEnd() {
 	bleOtaState = OTA_DONE;
 	bleOta.notifyPending = true;
 	bleOta.restartAtMs = millis() + 1500; // time for the phone to hear "done"
-	DebugLog.println("[BLE OTA] Firmware verified and installed; restarting.");
+	DebugLog.printf("[BLE OTA] Firmware verified and installed (%u packets resent, %u dropped on a full queue); restarting.\n",
+		(unsigned)bleOta.discarded, (unsigned)bleOtaQueueDrops);
 }
 
 static void bleOtaAbort(const char *why) {
@@ -1422,39 +1457,36 @@ static void bleOtaAbort(const char *why) {
 // reception keeps going, and reports progress.
 static void bleOtaLoop() {
 	if (bleOtaState == OTA_RECEIVING) {
-		if (bleOtaOverflow) {
-			bleOtaFail(OTA_ERR_OVERFLOW, "packets arrived faster than they could be written");
-		} else {
-			BleOtaChunk chunk;
-			for (int i = 0; i < 8 && xQueueReceive(bleOtaQueue, &chunk, 0) == pdTRUE; ++i) {
-				if (chunk.offset != bleOta.received) {
-					bleOtaFail(OTA_ERR_SEQUENCE, "packet out of sequence");
-					break;
-				}
-				if (bleOta.received + chunk.len > bleOta.size) {
-					bleOtaFail(OTA_ERR_SIZE, "more data than announced");
-					break;
-				}
-				if (Update.write(chunk.data, chunk.len) != chunk.len) {
-					bleOtaFail(OTA_ERR_WRITE, Update.errorString());
-					break;
-				}
-				mbedtls_sha256_update_ret(&bleOta.sha, chunk.data, chunk.len);
-				bleOta.received += chunk.len;
-				bleOta.lastDataMs = millis();
-				bleOta.notifyPending = true;
+		BleOtaChunk chunk;
+		for (int i = 0; i < 8 && xQueueReceive(bleOtaQueue, &chunk, 0) == pdTRUE; ++i) {
+			bleOta.lastSeenEnd = chunk.offset + chunk.len;
+			bleOta.notifyPending = true;
+			if (chunk.offset != bleOta.received || bleOta.received + chunk.len > bleOta.size) {
+				bleOta.discarded++; // not the next expected bytes: the phone will resend
+				continue;
 			}
-			if (bleOtaState == OTA_RECEIVING && millis() - bleOta.lastDataMs > BLE_OTA_IDLE_TIMEOUT_MS) {
-				bleOtaFail(OTA_ERR_TIMEOUT, "no data for 30 s");
+			if (Update.write(chunk.data, chunk.len) != chunk.len) {
+				bleOtaFail(OTA_ERR_WRITE, Update.errorString());
+				break;
 			}
+			mbedtls_sha256_update_ret(&bleOta.sha, chunk.data, chunk.len);
+			bleOta.received += chunk.len;
+			bleOta.lastDataMs = millis();
+		}
+		if (bleOtaState == OTA_RECEIVING && millis() - bleOta.lastDataMs > BLE_OTA_IDLE_TIMEOUT_MS) {
+			bleOtaFail(OTA_ERR_TIMEOUT, "no data for 30 s");
 		}
 	}
 
-	// Report when the queue has drained (the phone is waiting on that) or
-	// periodically during a long burst
-	if (bleOta.notifyPending && bleConnected
-		&& (uxQueueMessagesWaiting(bleOtaQueue) == 0 || millis() - bleOta.lastNotifyMs >= 250)) {
-		bleOtaNotify();
+	// Report once the queue has drained (the phone is waiting on that) — at
+	// most every 30 ms so notifications don't crowd out the phone's writes —
+	// or every 250 ms during a long burst
+	if (bleOta.notifyPending && bleConnected) {
+		uint32_t sinceLast = millis() - bleOta.lastNotifyMs;
+		bool drained = uxQueueMessagesWaiting(bleOtaQueue) == 0;
+		if ((drained && sinceLast >= 30) || sinceLast >= 250 || bleOtaState != OTA_RECEIVING) {
+			bleOtaNotify();
+		}
 	}
 
 	if (bleOtaState == OTA_DONE && bleOta.restartAtMs && (int32_t)(millis() - bleOta.restartAtMs) >= 0) {
@@ -1516,6 +1548,16 @@ static void bleHandleCommand(char source, const char *cmd) {
 // Call at the end of setup(), after the access point is up. A failure here
 // only loses BLE; the AP, dashboard and OTA carry on regardless.
 static void bleBegin() {
+	{
+		Preferences prefs;
+		if (prefs.begin("ble", true)) { // read-only; fails (harmlessly) if never written
+			bleGattLayoutChanged = prefs.getUInt("gattLayout", 0) != BLE_GATT_LAYOUT_VERSION;
+			prefs.end();
+		} else {
+			bleGattLayoutChanged = true;
+		}
+	}
+
 	bleCommandQueue = xQueueCreate(4, BLE_COMMAND_MAX);
 	bleOtaQueue = xQueueCreate(BLE_OTA_QUEUE_DEPTH, sizeof(BleOtaChunk));
 	if (!bleCommandQueue || !bleOtaQueue) {
@@ -1546,7 +1588,8 @@ static void bleBegin() {
 		NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN);
 	commit->setCallbacks(new BleCommitCallbacks());
 	bleOtaChr = service->createCharacteristic(BLE_OTA_UUID,
-		NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN | NIMBLE_PROPERTY::NOTIFY);
+		NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN
+		| NIMBLE_PROPERTY::NOTIFY);
 	bleOtaChr->setCallbacks(new BleOtaCallbacks());
 	service->start();
 
@@ -1581,6 +1624,19 @@ static void bleLoop() {
 	}
 	if (bleAuthEvent != 0) {
 		DebugLog.println(bleAuthEvent > 0 ? "[BLE] Phone paired (encrypted link)." : "[BLE] Pairing failed.");
+		if (bleAuthEvent > 0 && bleGattLayoutChanged) {
+			// Bonded phone back on an encrypted link: tell it to rediscover.
+			// NimBLE delivers the indication if the phone subscribed to
+			// Service Changed (iOS does for bonded devices).
+			ble_svc_gatt_changed(0x0001, 0xFFFF);
+			Preferences prefs;
+			if (prefs.begin("ble", false)) {
+				prefs.putUInt("gattLayout", BLE_GATT_LAYOUT_VERSION);
+				prefs.end();
+			}
+			bleGattLayoutChanged = false;
+			DebugLog.println("[BLE] Told the phone the service layout changed.");
+		}
 		bleAuthEvent = 0;
 	}
 

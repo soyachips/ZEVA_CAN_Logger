@@ -80,6 +80,10 @@
     <p class="muted" id="connectHint" style="margin:10px 0 0">Choose <b>ZEVA CAN</b> from the list. The logger's clock is set from this phone automatically on connect.</p>
   </section>
 
+  <div class="banner" id="staleGatt" hidden>
+    Your iPhone is using an out-of-date list of this logger's features, so some buttons are missing. In <b>Settings &gt; Bluetooth</b>, tap ⓘ next to <b>ZEVA CAN</b>, choose <b>Forget This Device</b>, then tap Reconnect here. You'll be asked for the passkey again the next time you sync.
+  </div>
+
   <section class="card" id="statusCard" hidden>
     <h2>Status</h2>
     <dl>
@@ -323,6 +327,7 @@ function setConn(state, label) {
   $('disconnectBtn').hidden = !on;
   $('setTimeBtn').hidden = !on;
   $('connectHint').hidden = on;
+  if (!on) $('staleGatt').hidden = true;
   $('statusCard').hidden = !on;
   $('liveCard').hidden = !on;
   $('dataCard').hidden = !on && !copy;
@@ -362,6 +367,10 @@ async function readStatus(throwOnError) {
 }
 
 function showStatus(s) {
+  // Firmware that should have a feature the phone can't see means iOS is
+  // using a cached copy of an older layout (see BLE_GATT_LAYOUT_VERSION).
+  const fw = parseInt(s.fw, 10) || 0;
+  $('staleGatt').hidden = !((fw >= 6 && !ch.commit) || (fw >= 7 && !ch.ota));
   $('sFw').textContent = `v${s.fw} · ${s.ota}`;
   if (s.time) {
     const drift = Math.round(s.now - Date.now() / 1000);
@@ -708,7 +717,8 @@ async function copyText() {
 // [u32 offset][bytes] in windows of OTA_WINDOW, each window waiting for the
 // logger's progress notification -> Commit "ota end" -> logger verifies,
 // installs and restarts -> page reconnects, which confirms the new image.
-const OTA_WINDOW = 12;          // packets in flight; the logger queues 24
+const OTA_WINDOW = 12;          // packets per window when each write waits for a response (v7-v8)
+const OTA_WINDOW_FAST = 32;     // without response (v9+); the logger queues 48
 const OTA_STATE = { IDLE: 0, RECEIVING: 1, VERIFYING: 2, DONE: 3, FAILED: 4 };
 const OTA_ERRORS = {
   1: "the logger couldn't start the update",
@@ -731,7 +741,11 @@ let otaWaiters = [];
 function onOtaPacket(event) {
   const b = bytesOf(event.target.value);
   if (b.length < 6) return;
-  otaProgress = { received: new DataView(b.buffer).getUint32(0, true), state: b[4], error: b[5] };
+  const dv = new DataView(b.buffer);
+  otaProgress = {
+    received: dv.getUint32(0, true), state: b[4], error: b[5],
+    lastSeen: b.length >= 10 ? dv.getUint32(6, true) : null, // v9+: end of the last packet the logger looked at
+  };
   const waiting = otaWaiters;
   otaWaiters = [];
   waiting.forEach(w => w());
@@ -833,26 +847,52 @@ async function installFirmware() {
       throwIfOtaFailed(p);
       log(`Firmware update started (${fmtBytes(bytes.length)}).`);
 
+      // v9+ firmware accepts writes without response: a whole window goes out
+      // in a few connection intervals instead of two intervals per packet.
+      // The logger only ever accepts the next expected offset, and reports
+      // where it got to; anything lost is simply resent from there.
+      const fast = !!(ch.ota.properties && ch.ota.properties.writeWithoutResponse && ch.ota.writeValueWithoutResponse);
+      const windowSize = fast ? OTA_WINDOW_FAST : OTA_WINDOW;
+      const write = fast
+        ? pkt => ch.ota.writeValueWithoutResponse(pkt)
+        : pkt => (ch.ota.writeValueWithResponse ? ch.ota.writeValueWithResponse(pkt) : ch.ota.writeValue(pkt));
       const payload = Math.max(20, Math.min(240, (s.mtu || 23) - 3 - 4));
       const startedAt = performance.now();
-      let offset = 0;
-      while (offset < bytes.length) {
-        for (let i = 0; i < OTA_WINDOW && offset < bytes.length; i++) {
-          const n = Math.min(payload, bytes.length - offset);
+      let confirmed = 0, next = 0, resends = 0, stalls = 0;
+      while (confirmed < bytes.length) {
+        otaProgress = null; // only reports from here on count for this window
+        for (let i = 0; i < windowSize && next < bytes.length; i++) {
+          const n = Math.min(payload, bytes.length - next);
           const pkt = new Uint8Array(4 + n);
-          new DataView(pkt.buffer).setUint32(0, offset, true);
-          pkt.set(bytes.subarray(offset, offset + n), 4);
-          await gatt(() => ch.ota.writeValueWithResponse ? ch.ota.writeValueWithResponse(pkt) : ch.ota.writeValue(pkt));
-          offset += n;
+          new DataView(pkt.buffer).setUint32(0, next, true);
+          pkt.set(bytes.subarray(next, next + n), 4);
+          await gatt(() => write(pkt));
+          next += n;
         }
-        const target = offset;
-        p = await waitForOta(p => p.received >= target || p.state === OTA_STATE.FAILED, 15000, 'writing');
+        const target = next;
+        try {
+          // Done when everything arrived, or the logger has looked at this
+          // window's last packet (so anything still missing was lost)
+          p = await waitForOta(p => p.state === OTA_STATE.FAILED || p.received >= target
+            || (p.lastSeen != null && p.lastSeen >= target), fast ? 4000 : 15000, 'writing');
+        } catch (e) {
+          // No report covering this window: assume its tail was lost
+          if (!fast || ++stalls > 5) throw e;
+          p = otaProgress || { received: confirmed, state: OTA_STATE.RECEIVING, error: 0 };
+        }
         throwIfOtaFailed(p);
+        if (p.received >= target) stalls = 0;
+        confirmed = Math.max(confirmed, p.received);
+        if (confirmed < target) { // something went missing: go back and resend
+          resends++;
+          next = confirmed;
+        }
         const secs = (performance.now() - startedAt) / 1000;
-        const rate = offset / secs;
-        const left = Math.max(0, (bytes.length - offset) / rate);
-        showFwProgress(`Sending · ${fmtBytes(offset)} of ${fmtBytes(bytes.length)} · ${fmtBytes(Math.round(rate))}/s · about ${Math.ceil(left / 60)} min left`, offset, bytes.length);
+        const rate = confirmed / secs;
+        const left = rate > 0 ? Math.max(0, (bytes.length - confirmed) / rate) : 0;
+        showFwProgress(`Sending · ${fmtBytes(confirmed)} of ${fmtBytes(bytes.length)} · ${fmtBytes(Math.round(rate))}/s · about ${Math.max(1, Math.ceil(left / 60))} min left`, confirmed, bytes.length);
       }
+      if (resends) log(`${resends} window(s) needed resending.`);
 
       showFwProgress('Checking the image…', bytes.length, bytes.length);
       await sendCommit('ota end');
