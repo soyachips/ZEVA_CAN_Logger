@@ -6,9 +6,17 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <ElegantOTA.h>
+#include <esp_ota_ops.h>
+#include <esp_timer.h>
 
 #include "secrets.h"
 #include "chartjs_gz.h"
+
+// --- FIRMWARE VERSION ---
+// Bump on every OTA so the dashboard shows which image is actually running.
+// The build timestamp distinguishes rebuilds even if the version isn't bumped.
+static const char *FW_VERSION = "4";
+static const char *FW_BUILD = __DATE__ " " __TIME__;
 
 // --- NETWORK CREDENTIAL MANAGEMENT ---
 // Real values live in include/secrets.h (gitignored) — see include/secrets.h.example
@@ -55,11 +63,15 @@ const char index_html[] PROGMEM = R"rawliteral(
         .cell-v { color: #ffffff; display: block; font-size: 13px; margin-top: 2px; }
         .btn { display: inline-block; background: #333; color: #fff; padding: 8px 16px; text-decoration: none; border-radius: 5px; margin-top: 10px; font-size: 13px; }
         .btn:hover { background: #444; }
+        .fw-status { font-size: 12px; color: #909090; margin-bottom: 10px; }
+        .fw-pending { color: #efa22c; }
+        .fw-valid { color: #4caf50; }
     </style>
 </head>
 <body>
     <h1>ZEVA BMS Dashboard</h1>
-    
+    <div class="fw-status" id="fwStatus">Firmware: loading...</div>
+
     <div class="summary-container">
         <div class="card"><div>Pack Voltage</div><div class="reading v-text"><span id="packV">0.0</span>V</div></div>
         <div class="card"><div>Pack Current</div><div class="reading i-text"><span id="packI">0.0</span>A</div></div>
@@ -84,8 +96,36 @@ const char index_html[] PROGMEM = R"rawliteral(
     <div class="cell-grid" id="liveCellGrid"></div>
 
     <a href="/update" class="btn">Go to Firmware Update</a>
+    <a href="#" class="btn" id="rebootBtn">Reboot Logger</a>
 
     <script>
+        function refreshFwStatus() {
+            fetch('/status').then(res => res.json()).then(s => {
+                const el = document.getElementById('fwStatus');
+                const stateClass = s.otaState === 'valid' ? 'fw-valid'
+                    : (s.otaState === 'pending-verify' ? 'fw-pending' : '');
+                el.innerHTML = `Firmware v${s.version} (built ${s.build}) &middot; ${s.partition} &middot; `
+                    + `<span class="${stateClass}">${s.otaState}</span> &middot; up ${s.uptimeS}s`;
+            }).catch(() => {});
+        }
+        refreshFwStatus();
+        setInterval(refreshFwStatus, 5000);
+
+        // Two taps to reboot, so a stray tap doesn't restart the logger
+        let rebootArmed = false;
+        document.getElementById('rebootBtn').addEventListener('click', e => {
+            e.preventDefault();
+            const btn = e.target;
+            if (!rebootArmed) {
+                rebootArmed = true;
+                btn.innerText = 'Tap again to reboot';
+                setTimeout(() => { rebootArmed = false; btn.innerText = 'Reboot Logger'; }, 4000);
+                return;
+            }
+            btn.innerText = 'Rebooting...';
+            fetch('/reboot', { method: 'POST' }).catch(() => {});
+        });
+
         let cellChart = null;
         let packLoadChart = null;
         let isInitialized = false;
@@ -442,6 +482,102 @@ private:
 
 static TeeLogger DebugLog;
 
+// --- OTA SAFETY NET (automatic rollback) ---
+// There's no USB cable for recovery, so a freshly OTA'd image has to prove it
+// still lets us back in before it's kept. The bootloader (Arduino-ESP32 2.x
+// prebuilt, CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y) boots a new image in the
+// PENDING_VERIFY state; if the chip resets while it's still pending, the
+// bootloader reverts to the previous image.
+//
+// A new image is confirmed only once a client has actually loaded the
+// dashboard over the access point (proving AP + web server work) and it has
+// been up for OTA_CONFIRM_MIN_UPTIME_MS (so a crash shortly after boot, e.g.
+// on the first CAN rows, still rolls back). If that hasn't happened within
+// OTA_CONFIRM_DEADLINE_US — including because setup()/loop() hung — the image
+// rolls itself back. The deadline runs on the esp_timer task, so it still
+// fires if the loop task is stuck.
+//
+// Every future build must keep this block, or the image after it loses the
+// protection.
+static const uint32_t OTA_CONFIRM_MIN_UPTIME_MS = 30000;
+static const uint64_t OTA_CONFIRM_DEADLINE_US = 15ULL * 60 * 1000000; // 15 minutes
+// TEMPORARY rollback test (build 3): never confirm, so a reboot must bring
+// back the previous image. MUST be false in every normal build.
+static const bool OTA_TEST_NEVER_CONFIRM = false;
+static bool otaPendingVerify = false;
+static bool otaClientSeen = false;
+static esp_timer_handle_t otaDeadlineTimer = nullptr;
+
+// Tells the Arduino core not to auto-confirm the image at startup (see
+// initArduino() in esp32-hal-misc.c); we confirm it ourselves below.
+extern "C" bool verifyRollbackLater() { return true; }
+
+static const char *otaRunningStateName() {
+	esp_ota_img_states_t state;
+	if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) != ESP_OK) {
+		return "unknown"; // e.g. image flashed over USB, no OTA state recorded
+	}
+	switch (state) {
+		case ESP_OTA_IMG_NEW:            return "new";
+		case ESP_OTA_IMG_PENDING_VERIFY: return "pending-verify";
+		case ESP_OTA_IMG_VALID:          return "valid";
+		case ESP_OTA_IMG_INVALID:        return "invalid";
+		case ESP_OTA_IMG_ABORTED:        return "aborted";
+		case ESP_OTA_IMG_UNDEFINED:      return "undefined";
+		default:                         return "unknown";
+	}
+}
+
+static void otaDeadlineExpired(void *) {
+	esp_ota_img_states_t state;
+	if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK
+		&& state == ESP_OTA_IMG_PENDING_VERIFY) {
+		Serial.println("[OTA] Image never confirmed; rolling back to previous firmware.");
+		// Reboots on success; returns only if there's no valid image to go back to.
+		esp_ota_mark_app_invalid_rollback_and_reboot();
+		Serial.println("[OTA] Rollback failed: no previous valid image. Staying on this one.");
+	}
+}
+
+// Call first thing in setup().
+static void otaSafetyBegin() {
+	const esp_partition_t *running = esp_ota_get_running_partition();
+	Serial.printf("[OTA] Firmware v%s (built %s), running from %s, state %s\n",
+		FW_VERSION, FW_BUILD, running ? running->label : "?", otaRunningStateName());
+
+	esp_ota_img_states_t state;
+	if (esp_ota_get_state_partition(running, &state) == ESP_OK && state == ESP_OTA_IMG_PENDING_VERIFY) {
+		otaPendingVerify = true;
+		esp_timer_create_args_t args = {};
+		args.callback = &otaDeadlineExpired;
+		args.name = "ota_deadline";
+		if (esp_timer_create(&args, &otaDeadlineTimer) == ESP_OK) {
+			esp_timer_start_once(otaDeadlineTimer, OTA_CONFIRM_DEADLINE_US);
+		}
+		Serial.println("[OTA] New image pending verification: open the dashboard within 15 min to keep it.");
+	}
+}
+
+// Call from every dashboard request handler.
+static void otaNoteClientSeen() {
+	otaClientSeen = true;
+}
+
+// Call every loop().
+static void otaSafetyLoop() {
+	if (OTA_TEST_NEVER_CONFIRM) return;
+	if (!otaPendingVerify || !otaClientSeen || millis() < OTA_CONFIRM_MIN_UPTIME_MS) return;
+	if (otaDeadlineTimer) {
+		esp_timer_stop(otaDeadlineTimer);
+	}
+	if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+		DebugLog.println("[OTA] New firmware confirmed; rollback cancelled.");
+	} else {
+		DebugLog.println("[OTA] Failed to mark firmware valid.");
+	}
+	otaPendingVerify = false;
+}
+
 static void writeLogHeader(File &file, int totalCellCount);
 
 static size_t readSyncOffset() {
@@ -671,6 +807,7 @@ static bool syncTimeFromNTP() {
 void setup() {
 	Serial.begin(115200);
 	delay(1000);
+	otaSafetyBegin(); // before anything that could hang, so the rollback deadline covers it
 
 	// Mount flash storage and the debug log first, before any WiFi activity,
 	// so the boot/connectivity sequence below gets captured to /log.txt even
@@ -721,7 +858,29 @@ void setup() {
 
 	// 2. Mount local system web routes
 	server.on("/", HTTP_GET, [](){
+		otaNoteClientSeen();
 		server.send_P(200, "text/html", index_html);
+	});
+
+	// Firmware identity + OTA state, shown on the dashboard
+	server.on("/status", HTTP_GET, [](){
+		otaNoteClientSeen();
+		const esp_partition_t *running = esp_ota_get_running_partition();
+		String json = "{";
+		json += "\"version\":\"" + String(FW_VERSION) + "\",";
+		json += "\"build\":\"" + String(FW_BUILD) + "\",";
+		json += "\"partition\":\"" + String(running ? running->label : "?") + "\",";
+		json += "\"otaState\":\"" + String(otaRunningStateName()) + "\",";
+		json += "\"uptimeS\":" + String(millis() / 1000);
+		json += "}";
+		server.send(200, "application/json", json);
+	});
+
+	// POST only, so a browser prefetch or stray link can't trigger it
+	server.on("/reboot", HTTP_POST, [](){
+		server.send(200, "text/plain", "Rebooting");
+		delay(500); // let the response go out
+		ESP.restart();
 	});
 
 	// Chart.js for the dashboard, stored gzipped (see tools/embed_chartjs.py)
@@ -732,6 +891,7 @@ void setup() {
 	});
 
 	server.on("/data", HTTP_GET, [](){
+		otaNoteClientSeen();
 		String json = "{";
 		json += "\"voltage\":" + String(packVoltage) + ",";
 		json += "\"current\":" + String(packCurrent) + ",";
@@ -1155,6 +1315,7 @@ void loop() {
 	// Serve dashboard / OTA requests from access point clients
 	server.handleClient();
 	ElegantOTA.loop();
+	otaSafetyLoop();
 
 	// 2. THE IDLE PROXIMITY ENGINE (Monitors home location arrival states)
 	if (isPackIdle()) {
@@ -1166,7 +1327,10 @@ void loop() {
 		}
 
 		// If current stays at exactly 0.0A for 15 seconds straight, scan for garage network
-		if (trackingZeroCurrent && (millis() - zeroCurrentStartTime >= 15000) && !hasScannedThisIdleSession) {
+		// Not while a fresh OTA image is unconfirmed: the sync takes the AP down
+		// and blocks the loop, which would stop the dashboard visit that
+		// confirms it and could run into the rollback deadline mid-sync.
+		if (trackingZeroCurrent && (millis() - zeroCurrentStartTime >= 15000) && !hasScannedThisIdleSession && !otaPendingVerify) {
 			hasScannedThisIdleSession = true;
 
 			DebugLog.println("\n[Idle Sensor] Vehicle stationary for 15s.");

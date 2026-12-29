@@ -9,7 +9,7 @@ An ESP32-S3-based logger for ZEVA BMS CAN data. It listens for ZEVA BMS packets 
 - logs to a single file (`/data.csv`) on a LittleFS partition in internal flash, only while the clock has been NTP-synced this boot and pack current is non-zero (charging or discharging) — idle rows and rows from unsynced sessions are still printed to Serial but not written to flash
 - if flash storage fills up (about 11.8 MB usable), logging pauses until the next home sync clears the file — see [Flash storage](#flash-storage)
 - the local file is deleted only once its contents are *fully* synced to Drive, so the next row logged starts a fresh file — a backlog too big to sync in one pass instead makes incremental progress via a persistent byte offset — see [Idle-triggered Drive sync](#idle-triggered-drive-sync)
-- hosts a WiFi access point (`ZEVA CAN`, device at `10.1.1.1`) serving a live dashboard (voltage/current + per-cell trend charts), plus firmware OTA updates at `/update` via ElegantOTA — see [Flashing firmware over WiFi (OTA)](#flashing-firmware-over-wifi-ota)
+- hosts a WiFi access point (`ZEVA CAN`, device at `10.1.1.1`) serving a live dashboard (voltage/current + per-cell trend charts), plus firmware OTA updates at `/update` via ElegantOTA, with automatic rollback if a new image isn't confirmed — see [Flashing firmware over WiFi (OTA)](#flashing-firmware-over-wifi-ota)
 - automatically detects when the vehicle has been idle (current within a small deadband of 0 A) for 15 seconds, and if a known home WiFi network is in range, syncs the entire not-yet-synced backlog to a persistent file on Google Drive — one bounded batch at a time (read into RAM with WiFi off, then WiFi on to upload), looping through batches until fully caught up rather than syncing only a capped amount per visit — see [Idle-triggered Drive sync](#idle-triggered-drive-sync)
 - can optionally mirror boot/connectivity/upload events (not raw telemetry) to a single evergreen `/log.txt` debug file in flash with per-line timestamps, so a run can be diagnosed without a serial monitor attached — off by default, see [Debug/event log](#debugevent-log-logtxt)
 
@@ -78,6 +78,29 @@ No USB cable needed. PlatformIO doesn't push anything anywhere by itself — it 
 5. Choose `firmware.bin` on that page and upload it. The board flashes and reboots into the new firmware automatically.
 
 **From a phone instead of a laptop**: upload `firmware.bin` to Google Drive from your computer, then on your phone download it from the Drive app to local storage (not just preview it — the browser's upload picker needs an actual file, e.g. in the Files app / Downloads). Do this *before* joining `ZEVA CAN`, since that network has no internet. Then join it, open `http://10.1.1.1/update` and upload the file the same way.
+
+**iPhone tip**: after the board reboots, iOS may quietly switch back to a network with internet (e.g. home WiFi), leaving the dashboard stuck on "Firmware: loading...". Check you're still joined to `ZEVA CAN`, or temporarily turn off Auto-Join for your home network.
+
+### Automatic rollback (OTA safety net)
+There's no USB recovery path in normal use, so a new image has to prove it still lets you back in before it's kept. The Arduino-ESP32 bootloader has app rollback enabled: a freshly flashed image boots in the `pending-verify` state, and if the chip resets while it's still pending, the bootloader goes back to the previous image.
+
+The firmware confirms a new image only once **a client has loaded the dashboard (or `/data` / `/status`) and it has been up for 30 seconds**. If that hasn't happened within **15 minutes** of boot — because the image crashes, hangs, or the access point doesn't come up — it rolls itself back. The home Drive sync is held off while an image is unconfirmed, so it can't take the AP down during that window.
+
+**So after every OTA: rejoin `ZEVA CAN` and open `http://10.1.1.1` within 15 minutes**, and keep it open for at least 30 seconds after boot. The status line under the heading shows:
+
+| Field | Meaning |
+|---|---|
+| `v<N> (built <date time>)` | `FW_VERSION` near the top of `src/main.cpp` — bump it for every OTA so you can tell images apart |
+| `app0` / `app1` | Which OTA slot is running; flips on every successful update |
+| `pending-verify` | New image, not yet confirmed — it will roll back if the board resets now |
+| `valid` | Confirmed; this is the image the board falls back to from now on |
+| `new` | The bootloader doesn't support rollback — the safety net isn't active |
+
+The dashboard also has a **Reboot Logger** button (tap twice; `POST /reboot`).
+
+This was verified on the real board: v1 → v2 flipped `app0` → `app1` and confirmed, and a test build that never confirmed itself (`OTA_TEST_NEVER_CONFIRM = true`) went back to v2 on reboot. Keep `OTA_TEST_NEVER_CONFIRM = false` in normal builds.
+
+**Every future build must keep the safety block** (`verifyRollbackLater()`, `otaSafetyBegin()` / `otaSafetyLoop()` and the `otaNoteClientSeen()` calls in the dashboard handlers), or the image *after* it loses this protection. It can't catch an image that runs and confirms itself but breaks something later, and partition-table changes still can't be done over OTA.
 
 ## Idle-triggered Drive sync
 Once pack current has read within `CURRENT_IDLE_THRESHOLD_MA` of zero (a deadband, not an exact-zero check — current sensors have noise/offset and rarely read exactly 0 at rest) for 15 straight seconds, and the home WiFi network is actually in range, the logger loops through batches until the whole backlog is drained (or something stops progress):
