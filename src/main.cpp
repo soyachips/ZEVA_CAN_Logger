@@ -17,7 +17,7 @@
 // --- FIRMWARE VERSION ---
 // Bump on every OTA so the dashboard shows which image is actually running.
 // The build timestamp distinguishes rebuilds even if the version isn't bumped.
-static const char *FW_VERSION = "5";
+static const char *FW_VERSION = "6";
 static const char *FW_BUILD = __DATE__ " " __TIME__;
 
 // --- NETWORK CREDENTIAL MANAGEMENT ---
@@ -614,6 +614,75 @@ static void clearSyncOffset() {
 	if (LittleFS.exists(SYNC_OFFSET_PATH)) LittleFS.remove(SYNC_OFFSET_PATH);
 }
 
+// --- Data file generation ---
+// A random ID given to each /data.csv when it's created, so a phone that
+// streamed one file can't later confirm (or resume) offsets against a
+// different file that replaced it — e.g. after a home sync deleted it and
+// logging started a new one. 0 means "no data file".
+static const char *DATA_GEN_PATH = "/data.gen";
+static uint32_t dataFileGen = 0;
+
+static void newDataFileGen() {
+	dataFileGen = esp_random() | 1; // never 0
+	if (LittleFS.exists(DATA_GEN_PATH)) LittleFS.remove(DATA_GEN_PATH);
+	File f = LittleFS.open(DATA_GEN_PATH, FILE_WRITE);
+	if (!f) return;
+	f.print(dataFileGen);
+	f.close();
+}
+
+static void clearDataFileGen() {
+	dataFileGen = 0;
+	if (LittleFS.exists(DATA_GEN_PATH)) LittleFS.remove(DATA_GEN_PATH);
+}
+
+// At boot: pick up the existing file's ID, give one to a file left by older
+// firmware that didn't have IDs, or clear a stale one.
+static void loadDataFileGen() {
+	if (!LittleFS.exists(DATA_FILE_PATH)) {
+		clearDataFileGen();
+		return;
+	}
+	if (LittleFS.exists(DATA_GEN_PATH)) {
+		File f = LittleFS.open(DATA_GEN_PATH, FILE_READ);
+		if (f) {
+			char buf[16] = {0};
+			size_t n = f.read((uint8_t *)buf, sizeof(buf) - 1);
+			f.close();
+			buf[n] = '\0';
+			dataFileGen = strtoul(buf, nullptr, 10);
+			if (dataFileGen != 0) return;
+		}
+	}
+	newDataFileGen();
+}
+
+static void bleAbortTransfer(); // BLE section below
+
+// Deletes the data file once everything in it is safely on Drive, along with
+// its sync offset and ID. The next row logged starts a fresh file.
+static void removeDataFile() {
+	bleAbortTransfer();
+	if (logFile) logFile.close();
+	LittleFS.remove(DATA_FILE_PATH);
+	clearSyncOffset();
+	clearDataFileGen();
+}
+
+// Current size of /data.csv, including every row logged so far.
+static size_t dataFileSize() {
+	if (logFile) {
+		logFile.flush();
+		return logFile.size();
+	}
+	if (!fsMounted || !LittleFS.exists(DATA_FILE_PATH)) return 0;
+	File f = LittleFS.open(DATA_FILE_PATH, FILE_READ);
+	if (!f) return 0;
+	size_t size = f.size();
+	f.close();
+	return size;
+}
+
 // True if there's room for another row. When storage fills up, logging simply
 // pauses (rows still go to Serial) until a home sync clears the data file.
 static bool storageHasRoom() {
@@ -662,6 +731,7 @@ static bool openDataFile(int totalCellCount) {
 	if (isNewFile) {
 		writeLogHeader(logFile, totalCellCount);
 		clearSyncOffset(); // a leftover offset can't apply to this new file
+		newDataFileGen();
 	}
 	return true;
 }
@@ -671,8 +741,6 @@ static bool openDataFile(int totalCellCount) {
 // placeholder header, that file so far contains nothing but that one header
 // line (data rows only start once real CAN current is flowing) — safe to
 // discard and recreate with the header it should have had all along.
-static void bleAbortTransfer(); // BLE section below
-
 static void trimDataFileHeaderIfNeeded(int totalCellCount) {
 	if (!dataFileNeedsHeaderTrim) return;
 	dataFileNeedsHeaderTrim = false;
@@ -682,6 +750,7 @@ static void trimDataFileHeaderIfNeeded(int totalCellCount) {
 	logFile = LittleFS.open(DATA_FILE_PATH, FILE_APPEND);
 	if (logFile) {
 		writeLogHeader(logFile, totalCellCount);
+		newDataFileGen(); // different contents, so offsets into the old one no longer apply
 	}
 	// If this reopen failed for some reason, logFile is left invalid and the
 	// normal openDataFile() call right after this naturally recreates the
@@ -866,6 +935,20 @@ static const char *BLE_DEVICE_NAME = "ZEVA CAN";
 #define BLE_CONTROL_UUID "e7a10002-3c5b-4f8e-9d21-6b0f2a9c4d17"
 #define BLE_DATA_UUID    "e7a10003-3c5b-4f8e-9d21-6b0f2a9c4d17"
 #define BLE_LIVE_UUID    "e7a10004-3c5b-4f8e-9d21-6b0f2a9c4d17"
+#define BLE_COMMIT_UUID  "e7a10005-3c5b-4f8e-9d21-6b0f2a9c4d17"
+
+// Commit writes need an encrypted, authenticated (passkey-paired) link: they
+// can make the logger delete data. iOS shows its pairing prompt the first
+// time the page writes to it; after that the phone stays bonded.
+#ifndef SECRET_BLE_PASSKEY
+#error "Add #define SECRET_BLE_PASSKEY <6 digits> to include/secrets.h (see secrets.h.example)"
+#endif
+static_assert(SECRET_BLE_PASSKEY >= 0 && SECRET_BLE_PASSKEY <= 999999 && SECRET_BLE_PASSKEY != 123456,
+	"SECRET_BLE_PASSKEY must be 6 digits and not 123456 (NimBLE treats that as unset)");
+
+// First byte of each queued command says which characteristic it came from
+static const char BLE_SRC_CONTROL = 'c';
+static const char BLE_SRC_COMMIT = 'k';
 
 static const uint32_t BLE_STATUS_INTERVAL_MS = 1000;
 static const uint32_t BLE_LIVE_INTERVAL_MS = 1000;
@@ -893,6 +976,7 @@ static volatile uint16_t blePeerMtu = 23;
 static volatile bool bleLiveSubscribed = false;
 static volatile bool bleConnectEvent = false;
 static volatile bool bleDisconnectEvent = false;
+static volatile int bleAuthEvent = 0; // 1 = paired/encrypted, -1 = pairing failed
 
 class BleServerCallbacks : public NimBLEServerCallbacks {
 	void onConnect(NimBLEServer *server, ble_gap_conn_desc *desc) override {
@@ -913,15 +997,32 @@ class BleServerCallbacks : public NimBLEServerCallbacks {
 	void onMTUChange(uint16_t mtu, ble_gap_conn_desc *desc) override {
 		blePeerMtu = mtu;
 	}
+	void onAuthenticationComplete(ble_gap_conn_desc *desc) override {
+		bleAuthEvent = (desc->sec_state.encrypted && desc->sec_state.authenticated) ? 1 : -1;
+	}
 };
+
+// Hands a written command to loop(), tagged with where it came from
+static void bleQueueCommand(char source, NimBLECharacteristic *chr) {
+	NimBLEAttValue value = chr->getValue();
+	char cmd[BLE_COMMAND_MAX] = {0};
+	cmd[0] = source;
+	size_t n = value.length() < BLE_COMMAND_MAX - 2 ? value.length() : BLE_COMMAND_MAX - 2;
+	memcpy(cmd + 1, value.data(), n);
+	xQueueSend(bleCommandQueue, cmd, 0); // dropped if loop() is backed up
+}
 
 class BleControlCallbacks : public NimBLECharacteristicCallbacks {
 	void onWrite(NimBLECharacteristic *chr, ble_gap_conn_desc *desc) override {
-		NimBLEAttValue value = chr->getValue();
-		char cmd[BLE_COMMAND_MAX] = {0};
-		size_t n = value.length() < BLE_COMMAND_MAX - 1 ? value.length() : BLE_COMMAND_MAX - 1;
-		memcpy(cmd, value.data(), n);
-		xQueueSend(bleCommandQueue, cmd, 0); // dropped if loop() is backed up
+		bleQueueCommand(BLE_SRC_CONTROL, chr);
+	}
+};
+
+// NimBLE itself refuses writes here unless the link is paired with the
+// passkey (WRITE_ENC | WRITE_AUTHEN), so anything arriving is trusted.
+class BleCommitCallbacks : public NimBLECharacteristicCallbacks {
+	void onWrite(NimBLECharacteristic *chr, ble_gap_conn_desc *desc) override {
+		bleQueueCommand(BLE_SRC_COMMIT, chr);
 	}
 };
 
@@ -970,13 +1071,22 @@ static void bleAbortTransfer() {
 	DebugLog.printf("[BLE] File stream aborted at offset %u.\n", (unsigned)bleXfer.next);
 }
 
-static void bleStartTransfer(size_t offset) {
+// expectedGen: the data file ID the phone saw in Status, or 0 to stream
+// whatever file is there. If the file has been replaced since, the stream is
+// refused (aborted) so the phone can't mix offsets from two different files.
+static void bleStartTransfer(size_t offset, uint32_t expectedGen) {
 	bleAbortTransfer();
 	bleXfer.abortPending = false;
 	bleXfer.next = 0;
 	bleXfer.end = 0;
 	bleXfer.bufStart = 0;
 	bleXfer.bufLen = 0;
+
+	if (expectedGen != 0 && expectedGen != dataFileGen) {
+		DebugLog.println("[BLE] Stream refused: the data file has changed since the phone last checked.");
+		bleXfer.abortPending = true;
+		return;
+	}
 
 	if (fsMounted && LittleFS.exists(DATA_FILE_PATH)) {
 		if (logFile) logFile.flush(); // so the snapshot includes every row so far
@@ -1076,26 +1186,17 @@ static void bleSendLive() {
 }
 
 static void bleUpdateStatus() {
-	size_t fileSize = 0;
-	if (logFile) {
-		fileSize = logFile.size();
-	} else if (fsMounted && LittleFS.exists(DATA_FILE_PATH)) {
-		File f = LittleFS.open(DATA_FILE_PATH, FILE_READ);
-		if (f) {
-			fileSize = f.size();
-			f.close();
-		}
-	}
+	size_t fileSize = dataFileSize();
 	size_t fsFree = fsMounted ? LittleFS.totalBytes() - LittleFS.usedBytes() : 0;
 
-	char json[256];
+	char json[288];
 	int len = snprintf(json, sizeof(json),
 		"{\"fw\":\"%s\",\"ota\":\"%s\",\"time\":%s,\"now\":%ld,\"log\":%s,"
-		"\"file\":%u,\"synced\":%u,\"fsFree\":%u,\"heap\":%u,\"minHeap\":%u,"
+		"\"gen\":%u,\"file\":%u,\"synced\":%u,\"fsFree\":%u,\"heap\":%u,\"minHeap\":%u,"
 		"\"up\":%lu,\"xfer\":%s}",
 		FW_VERSION, otaRunningStateName(), timeSynced ? "true" : "false",
 		(long)time(nullptr), logFile ? "true" : "false",
-		(unsigned)fileSize, (unsigned)readSyncOffset(), (unsigned)fsFree,
+		(unsigned)dataFileGen, (unsigned)fileSize, (unsigned)readSyncOffset(), (unsigned)fsFree,
 		(unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
 		(unsigned long)(millis() / 1000), bleXfer.active ? "true" : "false");
 	if (len > 0 && len < (int)sizeof(json)) {
@@ -1103,7 +1204,46 @@ static void bleUpdateStatus() {
 	}
 }
 
-static void bleHandleCommand(const char *cmd) {
+// "ack <gen> <offset>": the phone has stored everything before <offset> on
+// Drive. Moves the shared sync offset forward (the home sync uses the same
+// one), or deletes the file once all of it is confirmed.
+static void bleHandleAck(uint32_t gen, size_t offset) {
+	if (dataFileGen == 0 || !fsMounted || !LittleFS.exists(DATA_FILE_PATH)) {
+		DebugLog.println("[BLE] Confirm ignored: there's no data file.");
+		return;
+	}
+	if (gen != dataFileGen) {
+		DebugLog.println("[BLE] Confirm ignored: the data file has changed since it was streamed.");
+		return;
+	}
+	size_t size = dataFileSize();
+	if (offset > size) {
+		DebugLog.printf("[BLE] Confirm ignored: offset %u is past the end of the file (%u).\n", (unsigned)offset, (unsigned)size);
+		return;
+	}
+	if (offset == size) {
+		removeDataFile();
+		DebugLog.printf("[BLE] Phone confirmed all %u bytes are on Drive; data file cleared.\n", (unsigned)size);
+	} else if (offset > readSyncOffset()) {
+		writeSyncOffset(offset);
+		DebugLog.printf("[BLE] Phone confirmed %u of %u bytes are on Drive.\n", (unsigned)offset, (unsigned)size);
+	}
+}
+
+static void bleHandleCommand(char source, const char *cmd) {
+	if (source == BLE_SRC_COMMIT) {
+		unsigned long gen = 0, offset = 0;
+		if (strcmp(cmd, "pair") == 0) {
+			// The page writes this before uploading, to get pairing out of the way
+			DebugLog.println("[BLE] Paired link confirmed.");
+		} else if (sscanf(cmd, "ack %lu %lu", &gen, &offset) == 2) {
+			bleHandleAck((uint32_t)gen, (size_t)offset);
+		} else {
+			DebugLog.printf("[BLE] Unknown commit command: %s\n", cmd);
+		}
+		return;
+	}
+
 	if (strncmp(cmd, "time ", 5) == 0) {
 		long long epoch = atoll(cmd + 5);
 		if (epoch < 1700000000LL) { // before Nov 2023: not a real clock
@@ -1119,8 +1259,10 @@ static void bleHandleCommand(const char *cmd) {
 			enableDataLogging();
 		}
 	} else if (strncmp(cmd, "get ", 4) == 0) {
-		long long offset = atoll(cmd + 4);
-		bleStartTransfer(offset > 0 ? (size_t)offset : 0);
+		// "get <offset>" or "get <offset> <gen>"
+		unsigned long offset = 0, gen = 0;
+		sscanf(cmd + 4, "%lu %lu", &offset, &gen);
+		bleStartTransfer((size_t)offset, (uint32_t)gen);
 	} else if (strcmp(cmd, "stop") == 0) {
 		bleAbortTransfer();
 		bleXfer.abortPending = false; // the phone asked; no need to tell it
@@ -1140,6 +1282,11 @@ static void bleBegin() {
 
 	NimBLEDevice::init(BLE_DEVICE_NAME);
 	NimBLEDevice::setMTU(BLE_MAX_VALUE_LEN + 3);
+	// Passkey pairing: the logger has no screen, so it "displays" a fixed
+	// passkey that the phone's user types in. Bonded, so it's asked once.
+	NimBLEDevice::setSecurityAuth(true, true, true); // bonding, MITM protection, LE Secure Connections
+	NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
+	NimBLEDevice::setSecurityPasskey(SECRET_BLE_PASSKEY);
 
 	NimBLEServer *server = NimBLEDevice::createServer();
 	server->setCallbacks(new BleServerCallbacks());
@@ -1152,6 +1299,9 @@ static void bleBegin() {
 	bleDataChr = service->createCharacteristic(BLE_DATA_UUID, NIMBLE_PROPERTY::NOTIFY);
 	bleLiveChr = service->createCharacteristic(BLE_LIVE_UUID, NIMBLE_PROPERTY::NOTIFY);
 	bleLiveChr->setCallbacks(new BleLiveCallbacks());
+	NimBLECharacteristic *commit = service->createCharacteristic(BLE_COMMIT_UUID,
+		NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN);
+	commit->setCallbacks(new BleCommitCallbacks());
 	service->start();
 
 	NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
@@ -1180,10 +1330,14 @@ static void bleLoop() {
 		bleXfer.abortPending = false; // nobody to tell
 		DebugLog.println("[BLE] Phone disconnected.");
 	}
+	if (bleAuthEvent != 0) {
+		DebugLog.println(bleAuthEvent > 0 ? "[BLE] Phone paired (encrypted link)." : "[BLE] Pairing failed.");
+		bleAuthEvent = 0;
+	}
 
 	char cmd[BLE_COMMAND_MAX];
 	while (xQueueReceive(bleCommandQueue, cmd, 0) == pdTRUE) {
-		bleHandleCommand(cmd);
+		bleHandleCommand(cmd[0], cmd + 1);
 	}
 
 	static uint32_t lastStatusMs = 0;
@@ -1220,6 +1374,7 @@ void setup() {
 		Serial.println("Flash filesystem mount failed. Check the partition table includes a 'spiffs' data partition.");
 	} else {
 		fsMounted = true;
+		loadDataFileGen();
 		Serial.printf("Flash filesystem mounted (%u of %u bytes used).\n", (unsigned)LittleFS.usedBytes(), (unsigned)LittleFS.totalBytes());
 		if (!openDebugLogFile()) {
 			if (DEBUG_LOG_ENABLED) {
@@ -1797,8 +1952,7 @@ void loop() {
 							// Nothing left to read — already fully synced (e.g. a
 							// prior session finished but cleanup didn't run).
 							if (pendingReachedEOF) {
-								LittleFS.remove(DATA_FILE_PATH);
-								clearSyncOffset();
+								removeDataFile();
 								DebugLog.println("[Idle Sensor] Data file was already fully synced; cleared.");
 							}
 							break;
@@ -1844,8 +1998,7 @@ void loop() {
 
 						size_t newOffset = syncStartOffset + pendingBytesRead;
 						if (pendingReachedEOF) {
-							LittleFS.remove(DATA_FILE_PATH); // fully synced — next row logged starts a fresh file
-							clearSyncOffset();
+							removeDataFile(); // fully synced — next row logged starts a fresh file
 							DebugLog.println("[Idle Sensor] Data file fully synced and cleared.");
 							keepGoing = false;
 						} else {

@@ -32,6 +32,10 @@
   button.secondary { background: #333; }
   button:disabled { opacity: .45; cursor: default; }
   .row-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+  input[type=url] {
+    width: 100%; font: inherit; font-size: 14px; color: var(--text); background: #181818;
+    border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin: 6px 0 10px;
+  }
   dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 14px; margin: 0; }
   dt { color: var(--muted); }
   dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
@@ -45,12 +49,13 @@
   .cell b { display: block; font-size: 13px; color: var(--text); font-variant-numeric: tabular-nums; }
   .cell.min { border-color: var(--bad); } .cell.max { border-color: var(--ok); }
   .muted { color: var(--muted); font-size: 13px; }
+  .good { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
   progress { width: 100%; height: 10px; margin: 10px 0 4px; accent-color: var(--accent); }
   pre {
     background: #181818; border: 1px solid var(--line); border-radius: 8px; padding: 8px; margin: 10px 0 0;
     font-size: 11px; overflow-x: auto; white-space: pre; max-height: 160px;
   }
-  #log { font: 11px/1.4 ui-monospace, Menlo, Consolas, monospace; color: var(--muted); max-height: 180px; overflow-y: auto; white-space: pre-wrap; }
+  #log { font: 11px/1.4 ui-monospace, Menlo, Consolas, monospace; color: var(--muted); max-height: 220px; overflow-y: auto; white-space: pre-wrap; }
   .err { color: var(--bad); }
 </style>
 </head>
@@ -81,11 +86,33 @@
       <dt>Logger clock</dt><dd id="sClock">–</dd>
       <dt>Logging</dt><dd id="sLog">–</dd>
       <dt>Data file</dt><dd id="sFile">–</dd>
-      <dt>Already synced to Drive</dt><dd id="sSynced">–</dd>
+      <dt>Waiting to upload</dt><dd id="sPending">–</dd>
       <dt>Storage free</dt><dd id="sFs">–</dd>
       <dt>Memory free</dt><dd id="sHeap">–</dd>
       <dt>Up for</dt><dd id="sUp">–</dd>
     </dl>
+  </section>
+
+  <section class="card" id="dataCard" hidden>
+    <h2>Data</h2>
+    <div class="row-buttons">
+      <button id="syncBtn">Sync to Drive</button>
+      <button id="copyFileBtn" class="secondary">Save a copy</button>
+      <button id="stopBtn" class="secondary" hidden>Stop</button>
+    </div>
+    <p class="muted" style="margin:10px 0 0">Sync uploads everything not yet on Drive, then the logger clears it. The phone needs internet (mobile data or home WiFi — not the ZEVA CAN WiFi).</p>
+    <div id="progressWrap" hidden>
+      <progress id="progress" max="1" value="0"></progress>
+      <div class="muted" id="progressText"></div>
+    </div>
+    <p id="resultText" hidden style="margin:10px 0 0"></p>
+    <div id="copyResult" hidden>
+      <pre id="copyPreview"></pre>
+      <div class="row-buttons" style="margin-top:10px">
+        <button id="saveBtn" class="secondary">Save / share CSV</button>
+        <button id="copyTextBtn" class="secondary">Copy as text</button>
+      </div>
+    </div>
   </section>
 
   <section class="card" id="liveCard" hidden>
@@ -98,24 +125,15 @@
     <div class="cells" id="lCells"></div>
   </section>
 
-  <section class="card" id="dataCard" hidden>
-    <h2>Data file</h2>
+  <section class="card">
+    <h2>Drive upload</h2>
+    <label class="muted" for="uploadUrl">Your Apps Script web app URL — stored only on this phone, never in the page itself.</label>
+    <input type="url" id="uploadUrl" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off" autocapitalize="off" spellcheck="false">
     <div class="row-buttons">
-      <button id="downloadBtn">Download data file</button>
-      <button id="stopBtn" class="secondary" hidden>Stop</button>
+      <button id="saveUrlBtn" class="secondary">Save</button>
+      <button id="testUrlBtn" class="secondary">Test connection</button>
     </div>
-    <div id="dlProgressWrap" hidden>
-      <progress id="dlProgress" max="1" value="0"></progress>
-      <div class="muted" id="dlText"></div>
-    </div>
-    <div id="dlResult" hidden>
-      <p class="muted" id="dlSummary" style="margin:10px 0 0"></p>
-      <pre id="dlPreview"></pre>
-      <div class="row-buttons" style="margin-top:10px">
-        <button id="saveBtn" class="secondary">Save / share CSV</button>
-        <button id="copyBtn" class="secondary">Copy as text</button>
-      </div>
-    </div>
+    <p class="muted" id="urlStatus" style="margin:10px 0 0"></p>
   </section>
 
   <section class="card">
@@ -132,13 +150,17 @@ const SERVICE_UUID = 'e7a10000-3c5b-4f8e-9d21-6b0f2a9c4d17';
 const chrUuid = n => `e7a1000${n}-3c5b-4f8e-9d21-6b0f2a9c4d17`;
 const STREAM_ABORTED = 0xFFFFFFFF;
 const STATUS_POLL_MS = 2000;
+const UPLOAD_CHUNK_BYTES = 256 * 1024; // per Apps Script request, split at row boundaries
+const URL_KEY = 'zevaUploadUrl';
 
 const $ = id => document.getElementById(id);
 let device = null;
-let ch = {};                 // status, control, data, live
+let ch = {};                 // status, control, data, live, commit
 let statusTimer = null;
 let lastStatus = null;
-let download = null;         // in-progress or finished download
+let busy = false;            // a sync or copy is running
+let stream = null;           // the file stream in progress
+let copy = null;             // the last "Save a copy" result
 
 // --- Helpers ---
 function log(msg, isError) {
@@ -149,6 +171,9 @@ function log(msg, isError) {
   box.prepend(line);
   while (box.childNodes.length > 200) box.lastChild.remove();
 }
+
+const errText = e => (e && e.message) ? e.message : String(e);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 function fmtBytes(n) {
   if (n == null) return '–';
@@ -169,6 +194,16 @@ function bytesOf(dataView) {
   return new Uint8Array(dataView.buffer.slice(dataView.byteOffset, dataView.byteOffset + dataView.byteLength));
 }
 
+function concatBytes(chunks) {
+  const total = chunks.reduce((n, c) => n + c.length, 0);
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const c of chunks) { out.set(c, pos); pos += c.length; }
+  return out;
+}
+
+const isConnected = () => !!(device && device.gatt.connected);
+
 // Web Bluetooth allows one GATT operation at a time; queue them.
 let gattQueue = Promise.resolve();
 function gatt(op) {
@@ -177,12 +212,14 @@ function gatt(op) {
   return p;
 }
 
-function sendCommand(text) {
+function writeText(characteristic, text) {
   const data = new TextEncoder().encode(text);
-  return gatt(() => ch.control.writeValueWithResponse
-    ? ch.control.writeValueWithResponse(data)
-    : ch.control.writeValue(data));
+  return gatt(() => characteristic.writeValueWithResponse
+    ? characteristic.writeValueWithResponse(data)
+    : characteristic.writeValue(data));
 }
+const sendCommand = text => writeText(ch.control, text);
+const sendCommit = text => writeText(ch.commit, text);
 
 // --- Connection ---
 async function connect() {
@@ -198,6 +235,11 @@ async function connect() {
     ch.control = await service.getCharacteristic(chrUuid(2));
     ch.data = await service.getCharacteristic(chrUuid(3));
     ch.live = await service.getCharacteristic(chrUuid(4));
+    try {
+      ch.commit = await service.getCharacteristic(chrUuid(5));
+    } catch (e) {
+      ch.commit = null; // firmware older than v6: no sync to Drive
+    }
 
     ch.data.addEventListener('characteristicvaluechanged', onDataPacket);
     ch.live.addEventListener('characteristicvaluechanged', onLivePacket);
@@ -208,26 +250,26 @@ async function connect() {
     log(`Connected to ${device.name || 'logger'}.`);
     await setClock();
     await readStatus();
-    statusTimer = setInterval(readStatus, STATUS_POLL_MS);
+    statusTimer = setInterval(() => { if (!busy) readStatus(); }, STATUS_POLL_MS);
   } catch (e) {
     if (e && e.name === 'NotFoundError') {
       log('No device chosen.');
     } else {
-      log(`Connect failed: ${e && e.message ? e.message : e}`, true);
+      log(`Connect failed: ${errText(e)}`, true);
     }
-    setConn(device && device.gatt.connected ? 'on' : 'off');
+    setConn(isConnected() ? 'on' : 'off');
   }
 }
 
 function disconnect() {
-  if (device && device.gatt.connected) device.gatt.disconnect();
+  if (isConnected()) device.gatt.disconnect();
 }
 
 function onDisconnected() {
   clearInterval(statusTimer);
   statusTimer = null;
   gattQueue = Promise.resolve();
-  if (download && !download.done) finishDownload('Disconnected before the download finished.');
+  if (stream) endStream(new Error('Disconnected from the logger.'));
   setConn('off');
   log('Disconnected.');
 }
@@ -238,31 +280,43 @@ function setConn(state, label) {
   pill.textContent = label || (state === 'on' ? 'Connected' : 'Not connected');
   const on = state === 'on';
   $('connectBtn').hidden = on;
-  $('connectBtn').disabled = state === 'busy';
+  $('connectBtn').disabled = state === 'busy' || !navigator.bluetooth;
   $('connectBtn').textContent = device ? 'Reconnect' : 'Connect';
   $('disconnectBtn').hidden = !on;
   $('setTimeBtn').hidden = !on;
   $('connectHint').hidden = on;
-  for (const id of ['statusCard', 'liveCard', 'dataCard']) $(id).hidden = !on && !(id === 'dataCard' && download && download.done);
-  $('downloadBtn').disabled = !on || (download && !download.done);
+  $('statusCard').hidden = !on;
+  $('liveCard').hidden = !on;
+  $('dataCard').hidden = !on && !copy;
+  updateButtons();
+}
+
+function updateButtons() {
+  const on = isConnected();
+  $('syncBtn').disabled = !on || busy || !ch.commit;
+  $('copyFileBtn').disabled = !on || busy;
+  $('setTimeBtn').disabled = busy;
+  $('stopBtn').hidden = !busy;
 }
 
 // --- Clock ---
 async function setClock() {
-  const now = Math.floor(Date.now() / 1000);
-  await sendCommand(`time ${now}`);
+  await sendCommand(`time ${Math.floor(Date.now() / 1000)}`);
   log('Logger clock set from this phone.');
 }
 
 // --- Status ---
-async function readStatus() {
+async function readStatus(throwOnError) {
   try {
     const value = await gatt(() => ch.status.readValue());
     const s = JSON.parse(new TextDecoder().decode(bytesOf(value)));
     lastStatus = s;
     showStatus(s);
+    return s;
   } catch (e) {
-    if (device && device.gatt.connected) log(`Status read failed: ${e && e.message ? e.message : e}`, true);
+    if (throwOnError) throw e;
+    if (isConnected()) log(`Status read failed: ${errText(e)}`, true);
+    return null;
   }
 }
 
@@ -271,14 +325,15 @@ function showStatus(s) {
   if (s.time) {
     const drift = Math.round(s.now - Date.now() / 1000);
     const when = new Date(s.now * 1000).toLocaleString([], { hour12: false });
-    $('sClock').textContent = Math.abs(drift) <= 2 ? `${when}` : `${when} (${drift > 0 ? '+' : ''}${drift}s vs phone)`;
+    $('sClock').textContent = Math.abs(drift) <= 2 ? when : `${when} (${drift > 0 ? '+' : ''}${drift}s vs phone)`;
   } else {
     $('sClock').textContent = 'Not set';
   }
   $('sLog').textContent = s.log ? 'On (file open)'
     : s.time ? 'Ready (starts with the next row)' : 'Off until the clock is set';
   $('sFile').textContent = s.file ? fmtBytes(s.file) : 'Empty / none';
-  $('sSynced').textContent = fmtBytes(s.synced);
+  const pending = Math.max(0, (s.file || 0) - (s.synced || 0));
+  $('sPending').textContent = pending ? fmtBytes(pending) : 'Nothing';
   $('sFs').textContent = fmtBytes(s.fsFree);
   $('sHeap').textContent = `${Math.round(s.heap / 1024)} KB (lowest ${Math.round(s.minHeap / 1024)} KB)`;
   $('sUp').textContent = fmtDuration(s.up);
@@ -295,17 +350,13 @@ function onLivePacket(event) {
   liveFrame.chunks[part] = b.slice(3);
   if (liveFrame.chunks.filter(Boolean).length < parts) return;
 
-  const total = liveFrame.chunks.reduce((n, c) => n + c.length, 0);
-  const buf = new Uint8Array(total);
-  let pos = 0;
-  for (const c of liveFrame.chunks) { buf.set(c, pos); pos += c.length; }
+  const buf = concatBytes(liveFrame.chunks);
   liveFrame = null;
-  if (total < 8) return;
-
+  if (buf.length < 8) return;
   const dv = new DataView(buf.buffer);
   const packV = dv.getUint16(0, true) / 10;
   const packI = dv.getInt32(2, true) / 1000;
-  const n = Math.min(dv.getUint16(6, true), (total - 8) / 2);
+  const n = Math.min(dv.getUint16(6, true), (buf.length - 8) / 2);
   const cells = [];
   for (let i = 0; i < n; i++) cells.push(dv.getUint16(8 + i * 2, true) / 1000);
   showLive(packV, packI, cells);
@@ -341,115 +392,245 @@ function showLive(packV, packI, cells) {
   });
 }
 
-// --- Data file download ---
-async function startDownload() {
-  download = {
-    chunks: [], next: 0, gaps: 0, done: false, error: null,
-    expected: lastStatus ? lastStatus.file : 0,
-    startedAt: performance.now(), text: '',
-  };
-  $('dlResult').hidden = true;
-  $('dlProgressWrap').hidden = false;
-  $('downloadBtn').disabled = true;
-  $('stopBtn').hidden = false;
-  updateProgress();
-  log('Download requested.');
-  try {
-    await sendCommand('get 0');
-  } catch (e) {
-    finishDownload(`Couldn't start: ${e && e.message ? e.message : e}`);
+// --- File streaming ---
+// Asks the logger for /data.csv from `offset` and resolves with the bytes.
+// With `gen`, the logger refuses (aborts) if its file has been replaced since
+// that status was read, so offsets can never mix two different files.
+function streamFile(offset, gen, expectedEnd) {
+  return new Promise((resolve, reject) => {
+    stream = {
+      resolve, reject, chunks: [], start: offset, next: offset, gaps: 0,
+      expectedEnd: expectedEnd || 0, startedAt: performance.now(),
+    };
+    showProgress('Reading from logger', 0, 0);
+    sendCommand(gen ? `get ${offset} ${gen}` : `get ${offset}`).catch(e => endStream(e));
+  });
+}
+
+function endStream(error, endOffset) {
+  const s = stream;
+  stream = null;
+  if (!s) return;
+  if (error) { s.reject(error); return; }
+  const bytes = concatBytes(s.chunks);
+  if (bytes.length === 0) {
+    s.resolve({ bytes, start: Math.min(s.start, endOffset), end: endOffset });
+  } else if (s.gaps || endOffset !== s.next) {
+    s.reject(new Error(`Transfer was incomplete (${s.gaps} gap(s), ended at ${endOffset}, expected ${s.next}). Nothing was uploaded; try again.`));
+  } else {
+    s.resolve({ bytes, start: s.start, end: endOffset });
   }
 }
 
-async function stopDownload() {
-  if (!download || download.done) return;
-  try { await sendCommand('stop'); } catch (e) { /* finishing anyway */ }
-  finishDownload('Stopped.');
-}
-
 function onDataPacket(event) {
-  if (!download || download.done) return;
+  if (!stream) return;
   const b = bytesOf(event.target.value);
   if (b.length < 4) return;
   const offset = new DataView(b.buffer).getUint32(0, true);
   if (offset === STREAM_ABORTED) {
-    finishDownload('The logger stopped the transfer (a home sync may have started). Try again.');
+    endStream(new Error('The logger stopped the transfer (its file changed, or a home sync started). Try again.'));
     return;
   }
   const payload = b.slice(4);
-  if (payload.length === 0) {
-    if (offset !== download.next) download.gaps++;
-    finishDownload(null, offset);
-    return;
+  if (payload.length === 0) { endStream(null, offset); return; }
+  if (offset !== stream.next) {
+    stream.gaps++;
+    log(`Out of sequence: expected byte ${stream.next}, got ${offset}.`, true);
   }
-  if (offset !== download.next) {
-    download.gaps++;
-    log(`Out of sequence: expected byte ${download.next}, got ${offset}.`, true);
-  }
-  download.chunks.push(payload);
-  download.next = offset + payload.length;
-  if (!download.progressQueued) {
-    download.progressQueued = true;
-    requestAnimationFrame(() => { download.progressQueued = false; updateProgress(); });
+  stream.chunks.push(payload);
+  stream.next = offset + payload.length;
+  if (!stream.progressQueued) {
+    stream.progressQueued = true;
+    requestAnimationFrame(() => {
+      if (!stream) return;
+      stream.progressQueued = false;
+      const done = stream.next - stream.start;
+      const total = Math.max(stream.expectedEnd - stream.start, done);
+      const secs = (performance.now() - stream.startedAt) / 1000;
+      showProgress('Reading from logger', done, total, secs > 0.5 ? done / secs : 0);
+    });
   }
 }
 
-function updateProgress() {
-  if (!download) return;
-  const total = Math.max(download.expected || 0, download.next);
-  const secs = (performance.now() - download.startedAt) / 1000;
-  const rate = secs > 0.5 ? download.next / secs : 0;
-  $('dlProgress').max = total || 1;
-  $('dlProgress').value = download.next;
-  $('dlText').textContent = `${fmtBytes(download.next)} of ${total ? fmtBytes(total) : '?'}`
+function showProgress(label, done, total, rate) {
+  $('progressWrap').hidden = false;
+  $('progress').max = total || 1;
+  $('progress').value = done;
+  $('progressText').textContent = `${label} · ${fmtBytes(done)}${total ? ` of ${fmtBytes(total)}` : ''}`
     + (rate ? ` · ${fmtBytes(Math.round(rate))}/s` : '');
 }
 
-function finishDownload(error, endOffset) {
-  if (!download) return;
-  download.done = true;
-  download.error = error;
-  $('stopBtn').hidden = true;
-  $('downloadBtn').disabled = !(device && device.gatt.connected);
-  updateProgress();
-
-  if (error) {
-    log(error, true);
-    $('dlText').textContent += ` · ${error}`;
-    return;
-  }
-  const size = download.chunks.reduce((n, c) => n + c.length, 0);
-  const all = new Uint8Array(size);
-  let pos = 0;
-  for (const c of download.chunks) { all.set(c, pos); pos += c.length; }
-  download.bytes = all;
-  download.text = new TextDecoder().decode(all);
-
-  const secs = (performance.now() - download.startedAt) / 1000;
-  const lines = download.text.split('\n').filter(l => l.trim());
-  const rows = Math.max(0, lines.length - (lines[0] && lines[0].startsWith('timestamp') ? 1 : 0));
-  const sizeOk = endOffset === size;
-  log(`Download complete: ${fmtBytes(size)} in ${secs.toFixed(1)} s, ${rows} data rows`
-    + (download.gaps ? `, ${download.gaps} gap(s)` : '') + (sizeOk ? '.' : ` (logger said ${endOffset} bytes).`),
-    !sizeOk || download.gaps > 0);
-
-  $('dlSummary').textContent = size === 0
-    ? 'The logger has no data file right now (nothing logged since the last sync).'
-    : `${fmtBytes(size)} · ${rows} data row${rows === 1 ? '' : 's'} · ${secs.toFixed(1)} s`
-      + (sizeOk && !download.gaps ? ' · complete' : ' · incomplete, check the log');
-  $('dlPreview').textContent = lines.slice(0, 6).map(l => l.length > 160 ? l.slice(0, 160) + '…' : l).join('\n')
-    + (lines.length > 6 ? `\n… ${lines.length - 6} more line(s)` : '');
-  $('dlPreview').hidden = size === 0;
-  $('saveBtn').disabled = size === 0;
-  $('copyBtn').disabled = size === 0;
-  $('dlResult').hidden = false;
+function showResult(text, kind) {
+  $('resultText').hidden = false;
+  $('resultText').className = kind || '';
+  $('resultText').textContent = text;
 }
 
-async function saveCsv() {
-  if (!download || !download.bytes) return;
+async function withBusy(task) {
+  busy = true;
+  updateButtons();
+  $('resultText').hidden = true;
+  // Keep the screen on during a long transfer, where supported. Not awaited:
+  // some browsers leave the request pending, which must never block a sync.
+  let wakeLock = null, released = false;
+  try {
+    navigator.wakeLock.request('screen')
+      .then(l => { if (released) l.release().catch(() => {}); else wakeLock = l; })
+      .catch(() => {});
+  } catch (e) { /* not supported; fine */ }
+  try {
+    await task();
+  } finally {
+    busy = false;
+    released = true;
+    if (wakeLock) wakeLock.release().catch(() => {});
+    $('progressWrap').hidden = true;
+    updateButtons();
+    if (isConnected()) readStatus();
+  }
+}
+
+async function stopTask() {
+  if (stream) {
+    try { await sendCommand('stop'); } catch (e) { /* stopping anyway */ }
+    endStream(new Error('Stopped.'));
+  }
+  stopRequested = true;
+}
+let stopRequested = false;
+
+// --- Sync to Drive ---
+// Splits at row boundaries so a failed upload never leaves half a row on Drive.
+function splitAtLines(bytes, max) {
+  const out = [];
+  let pos = 0;
+  while (pos < bytes.length) {
+    let end = Math.min(pos + max, bytes.length);
+    if (end < bytes.length) {
+      const nl = bytes.lastIndexOf(10, end - 1);
+      if (nl >= pos) end = nl + 1;
+    }
+    out.push(bytes.subarray(pos, end));
+    pos = end;
+  }
+  return out;
+}
+
+async function uploadChunk(baseUrl, bytes, isFileStart) {
+  const url = new URL(baseUrl);
+  url.searchParams.set('filename', 'data.csv');
+  url.searchParams.set('first', isFileStart ? 'true' : 'false');
+  let res, text;
+  try {
+    // text/plain keeps this a "simple" request: no CORS preflight, which
+    // Apps Script can't answer. Code.gs reads the body regardless of type.
+    res = await fetch(url.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: new TextDecoder().decode(bytes),
+    });
+    text = await res.text();
+  } catch (e) {
+    throw new Error(`Couldn't reach Google (${errText(e)}). Is the phone online?`);
+  }
+  if (!text.includes('UPLOAD_SUCCESS')) {
+    throw new Error(`Drive upload failed: ${(text || `HTTP ${res.status}`).slice(0, 200)}`);
+  }
+}
+
+async function syncToDrive() {
+  const baseUrl = getUploadUrl();
+  if (!baseUrl) {
+    showResult('Add your Apps Script URL under "Drive upload" first.', 'warn');
+    $('uploadUrl').focus();
+    return;
+  }
+  stopRequested = false;
+  await withBusy(async () => {
+    let uploaded = 0, confirmed = 0;
+    try {
+      const s = await readStatus(true);
+      if (!s.gen || s.file <= s.synced) {
+        showResult('Nothing new to upload.', 'good');
+        log('Sync: nothing new to upload.');
+        return;
+      }
+
+      // Pair before uploading anything: if pairing is cancelled, nothing has
+      // gone to Drive that the logger wouldn't know about.
+      showProgress('Pairing (enter the passkey if asked)', 0, 0);
+      try {
+        await sendCommit('pair');
+      } catch (e) {
+        throw new Error(`Pairing didn't complete (${errText(e)}). Nothing was uploaded. If you typed a wrong passkey, forget "ZEVA CAN" in iOS Settings > Bluetooth and try again.`);
+      }
+
+      log(`Sync: reading ${fmtBytes(s.file - s.synced)} from the logger.`);
+      const r = await streamFile(s.synced, s.gen, s.file);
+      if (r.bytes.length === 0) {
+        showResult('Nothing new to upload.', 'good');
+        return;
+      }
+
+      const chunks = splitAtLines(r.bytes, UPLOAD_CHUNK_BYTES);
+      let pos = r.start;
+      for (let i = 0; i < chunks.length; i++) {
+        if (stopRequested) throw new Error('Stopped.');
+        showProgress(`Uploading to Drive (${i + 1} of ${chunks.length})`, uploaded, r.bytes.length);
+        await uploadChunk(baseUrl, chunks[i], pos === 0);
+        uploaded += chunks[i].length;
+        pos += chunks[i].length;
+        try {
+          await sendCommit(`ack ${s.gen} ${pos}`);
+          confirmed = uploaded;
+        } catch (e) {
+          throw new Error(`Uploaded, but couldn't tell the logger (${errText(e)}). The last ${fmtBytes(chunks[i].length)} will be sent again next time, so expect some duplicate rows on Drive.`);
+        }
+      }
+      await sleep(500); // let the logger process the last confirmation
+      showResult(`Uploaded ${fmtBytes(uploaded)} to Drive and the logger confirmed it.`, 'good');
+      log(`Sync complete: ${fmtBytes(uploaded)}.`);
+    } catch (e) {
+      const partial = confirmed ? ` (${fmtBytes(confirmed)} was uploaded and confirmed before this)` : '';
+      showResult(`${errText(e)}${partial}`, 'bad');
+      log(`Sync failed: ${errText(e)}`, true);
+    }
+  });
+}
+
+// --- Save a copy (whole file, no upload) ---
+async function saveCopy() {
+  stopRequested = false;
+  await withBusy(async () => {
+    try {
+      const s = await readStatus(true);
+      const r = await streamFile(0, 0, s.file);
+      copy = r.bytes;
+      const text = new TextDecoder().decode(copy);
+      const lines = text.split('\n').filter(l => l.trim());
+      const rows = Math.max(0, lines.length - (lines[0] && lines[0].startsWith('timestamp') ? 1 : 0));
+      if (!copy.length) {
+        showResult('The logger has no data file right now (nothing logged since the last sync).', 'good');
+        $('copyResult').hidden = true;
+        return;
+      }
+      showResult(`Copied ${fmtBytes(copy.length)} · ${rows} data row${rows === 1 ? '' : 's'}. This doesn't change anything on the logger.`, 'good');
+      $('copyPreview').textContent = lines.slice(0, 6).map(l => l.length > 160 ? l.slice(0, 160) + '…' : l).join('\n')
+        + (lines.length > 6 ? `\n… ${lines.length - 6} more line(s)` : '');
+      $('copyResult').hidden = false;
+      log(`Copy: ${fmtBytes(copy.length)}, ${rows} rows.`);
+    } catch (e) {
+      showResult(errText(e), 'bad');
+      log(`Copy failed: ${errText(e)}`, true);
+    }
+  });
+}
+
+async function shareCopy() {
+  if (!copy) return;
   const stamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
   const name = `zeva-${stamp}.csv`;
-  const file = new File([download.bytes], name, { type: 'text/csv' });
+  const file = new File([copy], name, { type: 'text/csv' });
   try {
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
       await navigator.share({ files: [file], title: name });
@@ -457,7 +638,7 @@ async function saveCsv() {
     }
   } catch (e) {
     if (e && e.name === 'AbortError') return; // share sheet dismissed
-    log(`Share failed (${e && e.message ? e.message : e}); trying a download instead.`, true);
+    log(`Share failed (${errText(e)}); trying a download instead.`, true);
   }
   const a = document.createElement('a');
   a.href = URL.createObjectURL(file);
@@ -468,29 +649,90 @@ async function saveCsv() {
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
 
-async function copyCsv() {
-  if (!download || !download.text) return;
+async function copyText() {
+  if (!copy) return;
   try {
-    await navigator.clipboard.writeText(download.text);
+    await navigator.clipboard.writeText(new TextDecoder().decode(copy));
     log('CSV copied to the clipboard.');
   } catch (e) {
-    log(`Copy failed: ${e && e.message ? e.message : e}`, true);
+    log(`Copy failed: ${errText(e)}`, true);
+  }
+}
+
+// --- Upload URL setting (kept in this phone's storage only) ---
+function normaliseUrl(raw) {
+  let v = (raw || '').trim();
+  if (v.startsWith('/macros/')) v = 'https://script.google.com' + v; // pasted SECRET_UPLOAD_SCRIPT_PATH
+  return v;
+}
+
+function getUploadUrl() {
+  let v = '';
+  try { v = localStorage.getItem(URL_KEY) || ''; } catch (e) { /* storage blocked */ }
+  return v;
+}
+
+function saveUploadUrl() {
+  const v = normaliseUrl($('uploadUrl').value);
+  if (v && !/^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec/.test(v)) {
+    $('urlStatus').textContent = 'That doesn\'t look like an Apps Script web app URL (https://script.google.com/macros/s/…/exec).';
+    $('urlStatus').className = 'muted bad';
+    return false;
+  }
+  try {
+    if (v) localStorage.setItem(URL_KEY, v); else localStorage.removeItem(URL_KEY);
+  } catch (e) {
+    $('urlStatus').textContent = `Couldn't save on this phone: ${errText(e)}`;
+    $('urlStatus').className = 'muted bad';
+    return false;
+  }
+  $('uploadUrl').value = v;
+  $('urlStatus').textContent = v ? 'Saved on this phone.' : 'Cleared.';
+  $('urlStatus').className = 'muted good';
+  return true;
+}
+
+// A GET reaches doGet -> doPost, which fails harmlessly with no body (it
+// throws before touching Drive) — but getting any reply back proves the URL
+// works and the browser lets the page read Google's response.
+async function testUploadUrl() {
+  if (!saveUploadUrl()) return;
+  const v = getUploadUrl();
+  if (!v) return;
+  $('urlStatus').textContent = 'Testing…';
+  $('urlStatus').className = 'muted';
+  try {
+    const res = await fetch(v);
+    const text = await res.text();
+    if (text.startsWith('UPLOAD_')) {
+      $('urlStatus').textContent = 'Reached your Apps Script — uploads should work.';
+      $('urlStatus').className = 'muted good';
+      log('Upload URL test: OK.');
+    } else {
+      $('urlStatus').textContent = `Got a reply, but not from the upload script: ${text.slice(0, 120)}`;
+      $('urlStatus').className = 'muted warn';
+    }
+  } catch (e) {
+    $('urlStatus').textContent = `Couldn't read a reply (${errText(e)}). Check the phone is online and the URL is the web app's /exec link.`;
+    $('urlStatus').className = 'muted bad';
+    log(`Upload URL test failed: ${errText(e)}`, true);
   }
 }
 
 // --- Wire up ---
 $('connectBtn').addEventListener('click', connect);
 $('disconnectBtn').addEventListener('click', disconnect);
-$('setTimeBtn').addEventListener('click', () => setClock().then(readStatus).catch(e => log(`Set clock failed: ${e.message || e}`, true)));
-$('downloadBtn').addEventListener('click', startDownload);
-$('stopBtn').addEventListener('click', stopDownload);
-$('saveBtn').addEventListener('click', saveCsv);
-$('copyBtn').addEventListener('click', copyCsv);
+$('setTimeBtn').addEventListener('click', () => setClock().then(() => readStatus()).catch(e => log(`Set clock failed: ${errText(e)}`, true)));
+$('syncBtn').addEventListener('click', syncToDrive);
+$('copyFileBtn').addEventListener('click', saveCopy);
+$('stopBtn').addEventListener('click', stopTask);
+$('saveBtn').addEventListener('click', shareCopy);
+$('copyTextBtn').addEventListener('click', copyText);
+$('saveUrlBtn').addEventListener('click', saveUploadUrl);
+$('testUrlBtn').addEventListener('click', testUploadUrl);
 
-if (!navigator.bluetooth) {
-  $('noBluetooth').hidden = false;
-  $('connectBtn').disabled = true;
-}
+$('uploadUrl').value = getUploadUrl();
+if (!navigator.bluetooth) $('noBluetooth').hidden = false;
 setConn('off');
 document.body.dataset.ready = '1';
 </script>

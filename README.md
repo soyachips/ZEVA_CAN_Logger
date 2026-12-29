@@ -30,7 +30,7 @@ No SD card: logs are stored in the module's internal flash.
 - Terminate the bus with 120Ω at both ends
 
 ## Flash storage
-`partitions.csv` splits the 16 MB flash into two 2 MB OTA app slots (the firmware is about 1 MB) and an 11.875 MB LittleFS data partition for `/data.csv`, `/data.offset` and the optional `/log.txt`. The partition is formatted automatically on first boot.
+`partitions.csv` splits the 16 MB flash into two 2 MB OTA app slots (the firmware is about 1 MB) and an 11.875 MB LittleFS data partition for `/data.csv`, `/data.offset`, `/data.gen` (the data file's ID, see [Bluetooth (BLE) interface](#bluetooth-ble-interface)) and the optional `/log.txt`. The partition is formatted automatically on first boot.
 
 The firmware stops writing rows when less than 32 KB of free space is left, logs a "Storage full" message once, and carries on printing rows to Serial. Logging resumes once a home sync deletes the fully uploaded data file.
 
@@ -41,6 +41,7 @@ Changing `partitions.csv` moves the data partition, so flash the board over seri
    - `SECRET_AP_PASSWORD` — WPA2 password (8-63 characters) for the logger's own `ZEVA CAN` access point. Anyone who joins the AP can flash firmware at `/update`, so don't leave it weak
    - `SECRET_HOME_SSID` / `SECRET_HOME_PASSWORD` — your home WiFi, used for NTP sync and automatic data upload
    - `SECRET_UPLOAD_SCRIPT_PATH` — the path portion of your Google Apps Script Web App deployment URL (everything after `script.google.com`)
+   - `SECRET_BLE_PASSKEY` — a 6-digit Bluetooth pairing passkey of your choice (a number, no quotes, not `123456`), entered on the phone the first time the web page syncs to Drive. The build stops with an error if it's missing
 2. Build and flash with PlatformIO (`pio run --target upload`). This board's auto-reset circuit isn't reliable — if you see `Wrong boot mode detected`, hold **BOOT**, tap **EN/RESET** once, keep holding BOOT until the upload starts connecting, then release.
 
 The dashboard's charting library (Chart.js) is built into the firmware and served from `/chart.js`, because the access point has no internet. It's stored gzipped in `include/chartjs_gz.h`; to change the Chart.js version, run `python tools/embed_chartjs.py <version>` and rebuild.
@@ -142,18 +143,34 @@ timestamp,packV,packI,cell1,cell2,...,cellN
 - a brand-new `/data.csv` is created at boot with a placeholder-width header (`cell1..cell192`, the maximum possible across `MAX_BMS_MODULES` × 12 cells/module) so the file exists immediately even with no CAN bus connected. The moment the first real CAN row is logged, that header is discarded and rewritten to the actual cell count from that row (`cell1..cellN`) — safe because at that point the file still contains nothing but the placeholder header itself, no real rows yet. This trim only ever happens once per boot, and only for a file setup() genuinely created fresh; resuming an existing `/data.csv` (from an earlier boot this session, or an unsynced backlog) leaves its already-real header untouched (see `openDataFile()` / `trimDataFileHeaderIfNeeded()`)
 
 ## Bluetooth (BLE) interface
-The logger advertises as `ZEVA CAN` over Bluetooth LE (NimBLE, one connection at a time) so a phone can talk to it with no WiFi involved — the groundwork for replacing the home-WiFi Drive sync with a web page on GitHub Pages, opened in a Web Bluetooth browser such as **Bluefy** on iPhone (iOS Safari doesn't support Web Bluetooth). It runs alongside the access point, OTA and home sync; nothing over BLE deletes data or moves the sync offset yet.
+The logger advertises as `ZEVA CAN` over Bluetooth LE (NimBLE, one connection at a time) so a phone can talk to it with no WiFi involved — the groundwork for replacing the home-WiFi Drive sync with a web page on GitHub Pages, opened in a Web Bluetooth browser such as **Bluefy** on iPhone (iOS Safari doesn't support Web Bluetooth). It runs alongside the access point, OTA and home sync.
+
+### The web page (`docs/`)
+[`docs/index.html`](docs/index.html) is served by GitHub Pages at `https://soyachips.github.io/ZEVA_CAN_Logger/` (Settings > Pages: deploy from branch `main`, folder `/docs`). Open it in **Bluefy** and tap **Connect**. It sets the logger's clock from the phone, shows status and live cell voltages, and has:
+- **Sync to Drive** — uploads everything not yet on Drive to the same Apps Script endpoint the home sync uses, then the logger clears it. The phone needs internet (mobile data or home WiFi, not the `ZEVA CAN` access point)
+- **Save a copy** — downloads the whole data file to the phone (share sheet / Files) without changing anything on the logger
+
+The Apps Script URL is entered once under **Drive upload** and kept only in the phone's browser storage — the page is public, and that URL is effectively a key that can append to your Drive, so it never goes in the repo. **Test connection** checks the URL is reachable without uploading anything. Pasting just the `SECRET_UPLOAD_SCRIPT_PATH` value (`/macros/s/…/exec`) works too.
+
+**How a sync works:** the page reads Status, writes `pair` to the Commit characteristic (which triggers iOS's pairing prompt the first time — enter `SECRET_BLE_PASSKEY`), streams the file from the sync offset, then uploads it in ~256 KB pieces split at row boundaries. After each piece Drive accepts, it writes `ack <gen> <offset>`, which moves the shared `/data.offset` forward; the confirmation covering the whole file deletes it (along with the offset and ID), exactly like a completed home sync. Pairing happens *before* any upload, so cancelling it never leaves data on Drive that the logger doesn't know about. If the phone loses its connection between an upload and its confirmation, that one piece is sent again next time (a few duplicate rows, never a gap).
+
+Uploads are sent as `text/plain`, which keeps them a "simple" cross-origin request with no CORS preflight (Apps Script can't answer one); `Code.gs` reads the body regardless of type, so it needs no changes.
 
 Service `e7a10000-3c5b-4f8e-9d21-6b0f2a9c4d17`:
 
 | Characteristic | UUID | Properties | Contents |
 |---|---|---|---|
-| Status | `e7a10001-…` | read | JSON, refreshed every second: `fw`, `ota` (OTA state), `time` (clock set?), `now` (Unix time), `log` (data file open?), `file` (data file size), `synced` (sync offset), `fsFree`, `heap`, `minHeap`, `up` (seconds), `xfer` (stream running?) |
-| Control | `e7a10002-…` | write | UTF-8 text commands: `time <unix seconds UTC>` sets the clock (and starts logging if it wasn't already); `get <byte offset>` streams `/data.csv` from that offset on Data; `stop` cancels a stream |
-| Data | `e7a10003-…` | notify | File stream packets: 4-byte little-endian file offset, then the bytes at that offset. A packet with no bytes and offset equal to the file size marks the end; offset `0xFFFFFFFF` means the stream was aborted (phone disconnected, a home sync started, or the file was recreated) |
+| Status | `e7a10001-…` | read | JSON, refreshed every second: `fw`, `ota` (OTA state), `time` (clock set?), `now` (Unix time), `log` (data file open?), `gen` (data file ID, 0 = no file), `file` (data file size), `synced` (sync offset), `fsFree`, `heap`, `minHeap`, `up` (seconds), `xfer` (stream running?) |
+| Control | `e7a10002-…` | write | UTF-8 text commands: `time <unix seconds UTC>` sets the clock (and starts logging if it wasn't already); `get <byte offset> [gen]` streams `/data.csv` from that offset on Data — with `gen`, it's refused (aborted) if the file has been replaced since; `stop` cancels a stream |
+| Data | `e7a10003-…` | notify | File stream packets: 4-byte little-endian file offset, then the bytes at that offset. A packet with no bytes and offset equal to the file size marks the end; offset `0xFFFFFFFF` means the stream was aborted (phone disconnected, a home sync started, the file was recreated, or `gen` didn't match) |
+| Commit | `e7a10005-…` | write, **paired only** | UTF-8 text: `pair` (no-op, used to trigger pairing up front); `ack <gen> <offset>` — everything before `offset` is safely on Drive: moves the shared sync offset forward, or deletes the file when `offset` is its full size. Ignored if `gen` doesn't match or `offset` is past the end. Requires an encrypted, passkey-authenticated (bonded) link, enforced by NimBLE |
 | Live | `e7a10004-…` | notify | One pack snapshot per second while subscribed, split across packets as `[frame#][part][part count]` + a slice of `[u16 packV in 0.1 V][i32 packI in mA][u16 cell count][u16 cell mV …]`, all little-endian. Lossy: a frame that can't be fully sent is dropped |
 
-All the full UUIDs share the suffix `-3c5b-4f8e-9d21-6b0f2a9c4d17`. A stream covers the file as it was when `get` arrived; rows logged meanwhile can be fetched with another `get` from where it ended. Because the commands are plain text, it can be exercised with a generic BLE app such as **nRF Connect** before the web page exists.
+All the full UUIDs share the suffix `-3c5b-4f8e-9d21-6b0f2a9c4d17`. A stream covers the file as it was when `get` arrived; rows logged meanwhile can be fetched with another `get` from where it ended.
+
+**The data file ID (`gen`)** is a random number given to each new `/data.csv` (stored in `/data.gen`) and replaced whenever the file is deleted or recreated. Offsets only mean something within one file, so the page passes the ID it saw in Status to `get` and `ack`, and the logger refuses either if its file has been replaced in between (say, a home sync finished and logging started a new file). BLE and the home sync share the same `/data.offset`, so whichever one runs next picks up where the other left off.
+
+**Pairing:** the logger has no screen, so it uses a fixed passkey (`SECRET_BLE_PASSKEY`) as its "display". Bonds are kept in NVS, which survives OTA updates. If pairing ever gets stuck (e.g. a mistyped passkey), forget `ZEVA CAN` in iOS Settings > Bluetooth and sync again to re-pair. Because the commands are plain text, it can be exercised with a generic BLE app such as **nRF Connect** before the web page exists.
 
 All BLE work (commands, file reads, sending) happens in `loop()`, a few packets per pass so CAN reception keeps up, and never at the same time as logging or the home sync. The web dashboard's status line shows free heap (and the lowest it's been since boot) plus the BLE state, since BLE shares memory with WiFi and the home sync needs a healthy margin to bring WiFi up.
 
