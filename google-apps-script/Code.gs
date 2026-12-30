@@ -15,7 +15,10 @@
 // The old single-file path (no "session" parameter: append to data.csv) is
 // kept for firmware before v11.
 
-var SCRIPT_VERSION = 3;
+// Version 4 (firmware v15+): reads columns by header name, so files with the
+// ahRem (Ah remaining) and temp1..tempM (module temperature) columns are
+// understood; each session also records its temperature range and Ah.
+var SCRIPT_VERSION = 4;
 var SESSION_ID_PATTERN = /^(\d{8})-(\d{6})-(ride|charge|legacy)-([0-9a-f]{4,8})$/;
 var INDEX_NAME = 'sessions-index.json';
 var STATS_FOLDER = 'stats';
@@ -133,8 +136,17 @@ function sessionFileName_(match) {
 //   minV    lowest voltage the cell reached.
 //   endMv   average offset over the session's last 10 rows, mV (for a charge:
 //           where each cell finished relative to the others).
-// Columns of each row: timestamp, packV, packI, cell1..cellN. Discharge
-// current is positive.
+// Columns are found by name from the file's header line (only the first
+// upload of a session contains it, so the layout is kept in the stats).
+// Firmware v15+ writes timestamp, packV, packI, ahRem, cell1..cellN,
+// temp1..tempM; older files have just timestamp, packV, packI, cell1..cellN.
+// Discharge current is positive.
+//
+// Per session (not per cell): tempMin / tempMax / tempAvg over every fitted
+// module sensor (°C), and ahStart / ahEnd (EVMS Ah remaining at the first and
+// last rows). Temperature matters because cold cells sag more for everyone;
+// the per-cell figures are relative to the pack so mostly cancel it, but it
+// explains odd sessions.
 
 function updateIndex_(root, id, match, file, added) {
   var st = loadStats_(root, id) || newStats_(id, match[3]);
@@ -171,7 +183,24 @@ function newStats_(id, kind) {
     n: 0, sI: 0, sII: 0, sD: [], sDI: [],
     restN: 0, restD: [], loadN: 0, loadD: [],
     minV: [], maxV: [], tail: [],
+    layout: null,
+    tN: 0, tSum: 0, tMin: null, tMax: null,
+    ahStart: null, ahStartTs: null, ahEnd: null, ahEndTs: null,
   };
+}
+
+// Column positions from a header line. Unknown columns are ignored.
+function layoutFromHeader_(line) {
+  var cols = line.split(','), L = { v: -1, a: -1, ah: -1, cells: [], temps: [] };
+  for (var i = 0; i < cols.length; i++) {
+    var c = cols[i].trim();
+    if (c === 'packV') L.v = i;
+    else if (c === 'packI') L.a = i;
+    else if (c === 'ahRem') L.ah = i;
+    else if (/^cell\d+$/.test(c)) L.cells.push(i);
+    else if (/^temp\d+$/.test(c)) L.temps.push(i);
+  }
+  return L;
 }
 
 function median_(values) {
@@ -184,18 +213,44 @@ function foldRows_(st, text) {
   var lines = text.split('\n');
   for (var i = 0; i < lines.length; i++) {
     var line = lines[i].trim();
-    if (!line || line.indexOf('timestamp') === 0) continue;
+    if (!line) continue;
+    if (line.indexOf('timestamp') === 0) { st.layout = layoutFromHeader_(line); continue; }
     var cols = line.split(',');
     if (cols.length < 4) continue;
-    var ts = cols[0], v = parseFloat(cols[1]), a = parseFloat(cols[2]);
+    var L = st.layout && st.layout.v >= 0 && st.layout.a >= 0 && st.layout.cells.length ? st.layout : null;
+    var ts = cols[0], v = parseFloat(cols[L ? L.v : 1]), a = parseFloat(cols[L ? L.a : 2]);
     if (isNaN(a)) continue;
-    var cells = [];
-    for (var c = 3; c < cols.length; c++) {
-      var cell = parseFloat(cols[c]);
-      if (isNaN(cell) || cell < 1) break; // unused/absent cells read near 0
-      cells.push(cell);
+    var cells = [], c, cell;
+    if (L) {
+      for (c = 0; c < L.cells.length; c++) {
+        cell = parseFloat(cols[L.cells[c]]);
+        if (isNaN(cell) || cell < 1) { cells = []; break; } // damaged row: skip it whole
+        cells.push(cell);
+      }
+    } else {
+      // No header seen (stats from before v4): the original layout
+      for (c = 3; c < cols.length; c++) {
+        cell = parseFloat(cols[c]);
+        if (isNaN(cell) || cell < 1) break; // unused/absent cells read near 0
+        cells.push(cell);
+      }
     }
     if (!cells.length) continue;
+
+    if (L) {
+      for (c = 0; c < L.temps.length; c++) {
+        var tv = parseFloat(cols[L.temps[c]]);
+        if (isNaN(tv)) continue; // sensor not fitted
+        st.tN = (st.tN || 0) + 1; st.tSum = (st.tSum || 0) + tv;
+        st.tMin = minOf_(st.tMin === undefined ? null : st.tMin, tv);
+        st.tMax = maxOf_(st.tMax === undefined ? null : st.tMax, tv);
+      }
+      var ah = L.ah >= 0 ? parseFloat(cols[L.ah]) : NaN;
+      if (!isNaN(ah)) {
+        if (!st.ahStartTs || ts < st.ahStartTs) { st.ahStartTs = ts; st.ahStart = ah; }
+        if (!st.ahEndTs || ts >= st.ahEndTs) { st.ahEndTs = ts; st.ahEnd = ah; }
+      }
+    }
 
     if (!st.start || ts < st.start) st.start = ts;
     if (!st.end || ts > st.end) st.end = ts;
@@ -260,6 +315,11 @@ function summaryOf_(st) {
     minPackV: st.minPackV, maxPackV: st.maxPackV, minPackI: st.minPackI, maxPackI: st.maxPackI,
     minCell: st.minCell, maxCell: st.maxCell, maxSpreadMv: st.maxSpreadMv,
     restRows: st.restN, loadRows: st.loadN,
+    tempMin: st.tMin === undefined ? null : st.tMin,
+    tempMax: st.tMax === undefined ? null : st.tMax,
+    tempAvg: st.tN ? round_(st.tSum / st.tN, 1) : null,
+    ahStart: st.ahStart === undefined ? null : st.ahStart,
+    ahEnd: st.ahEnd === undefined ? null : st.ahEnd,
     bytes: st.bytes, updated: st.updated,
     health: healthOf_(st),
   };

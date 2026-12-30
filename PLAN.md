@@ -2,7 +2,7 @@
 
 What's done, what's been checked on real hardware, and what's still outstanding. Kept up to date as work happens; see the [README](README.md) for how everything works.
 
-*Last updated: 31 Dec 2026. Latest firmware: v14 (built, not yet on the board).*
+*Last updated: 31 Dec 2026. Latest firmware: v15 (built, not yet on the board).*
 
 ## Right now: the logger is unreachable
 v11 ran fine and was confirmed, then hung at startup before WiFi or Bluetooth came up (steady 0.15 W, no radio) — no over-the-air way back in. Firmware v12+ adds a boot watchdog and safe mode so this can't happen again, but getting v13 onto the board needs a cable once.
@@ -11,16 +11,16 @@ v11 ran fine and was confirmed, then hung at startup before WiFi or Bluetooth ca
 - [ ] Wire it: adapter TX → board RX0, adapter RX → board TX0, GND → GND
 - [ ] Capture the v11 boot log (`pio device monitor -p COMx -b 115200`, press EN) to confirm where it hangs
 - [ ] Erase stored data (old data isn't needed): `pio pkg exec -p tool-esptoolpy -- esptool.py --chip esp32s3 --port COMx erase_region 0x410000 0xBE0000`
-- [ ] Flash v14: `pio run -e esp32s3 -t upload --upload-port COMx` (BOOT/EN sequence if needed; image also saved at `.pio/recovery/firmware-v14.bin`)
-- [ ] Check it comes up: Bluetooth within ~1 s, page connects, `v14 · valid`; WiFi is off in normal use (rescue WiFi only on request or in safe mode)
+- [ ] Flash v15: `pio run -e esp32s3 -t upload --upload-port COMx` (BOOT/EN sequence if needed; image also saved at `.pio/recovery/firmware-v15.bin`; v14 without the new columns is at `firmware-v14.bin`)
+- [ ] Check it comes up: Bluetooth within ~1 s, page connects, `v15 · valid`; WiFi is off in normal use (rescue WiFi only on request or in safe mode)
 - [ ] Deliberate safe-mode test (a test build that hangs at boot should come up in safe mode after 3 resets, with the page's banner and **Erase stored data** working)
 
 ## Bench tests (after recovery)
 - [ ] **Sleep now (test)** on the Status card: note the sleep power on the bench supply (expect ~0.12–0.18 W with the SN65HVD230 module)
 - [ ] Confirm it wakes on CAN traffic (needs a CAN source), or at least that a power-cycle brings it back
-- [ ] A Bluetooth firmware update from v14 still works (install v14 again, or a version bump)
+- [ ] A Bluetooth firmware update from v15 still works (install v15 again, or a version bump)
 - [ ] **Start rescue WiFi** from the page: `ZEVA CAN` appears, `10.1.1.1` shows the rescue page, a WiFi install via `/update` works and confirms
-- [ ] Automatic revert: once v14 has started cleanly 5 times (known good), install a test build that hangs at boot — after 3 watchdog resets it should switch back to v14 by itself, and the page should show "Running the previous firmware"
+- [ ] Automatic revert: once v15 has started cleanly 5 times (known good), install a test build that hangs at boot — after 3 watchdog resets it should switch back to v15 by itself, and the page should show "Running the previous firmware"
 
 ## Bike tests
 - [ ] Wire the logger to the bike's always-on 12V (check the board's input is rated for automotive 12V; add a TVS diode if unsure)
@@ -35,6 +35,8 @@ v11 ran fine and was confirmed, then hung at startup before WiFi or Bluetooth ca
 
 ## Google side
 - [x] Upload script (CAN Logger project) on Code.gs v3, `DRIVE_FOLDER_ID` set
+- [ ] **Update the upload script to Code.gs v4** (paste, then Deploy > Manage deployments > New version) before syncing from v15 — the page refuses to sync until **Test connection** shows v4
+- [ ] Paste the updated `History.html` into the history project and deploy a new version (temperature and Ah in the session list and detail)
 - [x] History page project deployed "Only myself", title "ZEVA BMS Cell Health"
 - [x] Old `data.csv` imported (it held one ride: 14 Sep 2026)
 - [ ] Paste the latest `Code.gs` (fast `createDemoData`) if not done yet
@@ -56,8 +58,9 @@ From the 31 Dec 2026 design review, in suggested order. The goal behind all of t
 - [ ] If sleep clock drift turns out small, drop the home-WiFi clock check too (the phone sets the time every ride) — also takes the home WiFi password out of the firmware
 
 **4. Record more of what matters for cell health**
-- [ ] Add state of charge (EVMS Broadcast Status bytes 1–2, Ah remaining) to every row, so cells can be compared at similar charge levels
-- [ ] Decode the BMS modules' temperature packet (BPID+4, 2 bytes: two sensors per module, °C + 40, 0 = no sensor; currently received but ignored) and log one column per fitted sensor, so winter vs summer doesn't look like degradation. The Drive script must read columns by header name first
+- [x] Add state of charge (EVMS Broadcast Status bytes 1–2, Ah remaining) to every row, so cells can be compared at similar charge levels — **built in v15** (`ahRem` column; Status card **Charge left**). Not yet on the board
+- [x] Decode the BMS modules' temperature packet (BPID+4, 2 bytes: two sensors per module, °C + 40, 0 = no sensor) and log one column per sensor, so winter vs summer doesn't look like degradation — **built in v15** (`temp1..tempM`, empty if not fitted; Status card **Module temps**). Drive script v4 reads columns by header name and records each session's temperature range and Ah at start/end; history page shows them. Parsing checked in headless Chrome: identical health figures for the real September ride in old and v15 layouts. Not yet on the board
+- [ ] Use temperature in the health figures (e.g. only compare resistance across sessions at similar temperatures) once real data shows how much it matters
 - [ ] Per-charge capacity estimate: each cell's voltage rise per Ah during a steady charge (a cell that's lost capacity rises faster) — the clearest "replace it" signal
 - [ ] `rebuildIndex()` in the upload script to recompute every session's figures from the stored CSVs when a figure's definition changes
 
@@ -90,6 +93,7 @@ Verified on the real board unless noted.
 - **Firmware updates over Bluetooth** (v7–v9): ~11 KB/s, about 2 minutes; iOS feature-cache refresh (v8) verified
 - **EVMS state and logging rules** (v10): Running / Charging / 12V decoded; ~11× less data — replayed against a real ride
 - **One file per ride and charge, home WiFi sync removed** (v11): Apps Script v2, no duplicate rows — simulated end to end (v11 then hung on the board, see above)
+- **Module temperatures and state of charge in every row** (v15, Code.gs v4) — built and simulated, not yet on the board
 - **Bluetooth-only with rescue WiFi, and automatic revert to the previous firmware** (v14) — built, not yet on the board
 - **Boot watchdog, safe mode, erase from the page, CAN and Bluetooth first at startup** (v12) — built, not yet on the board
 - **Deep sleep on always-on 12V, wake on CAN** (v13) — built, not yet on the board

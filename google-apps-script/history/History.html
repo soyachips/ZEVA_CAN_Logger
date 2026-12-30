@@ -136,6 +136,17 @@ const median = arr => {
 const fmtDate = d => d.toLocaleString([], { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
 const fmtDay = ms => new Date(ms).toLocaleDateString([], { day: 'numeric', month: 'short' });
 const fmtNum = (x, places) => (x === null || x === undefined || isNaN(x)) ? '–' : x.toFixed(places);
+const known = x => x !== null && x !== undefined && !isNaN(x);
+// " · 14–19 °C · used 12.3 Ah" from firmware v15+ sessions; "" for older ones
+function extrasText(s) {
+  let out = '';
+  if (known(s.tempMin)) out += s.tempMin === s.tempMax ? ` · ${s.tempMin} °C` : ` · ${s.tempMin}–${s.tempMax} °C`;
+  if (known(s.ahStart) && known(s.ahEnd)) {
+    const d = s.ahStart - s.ahEnd;
+    if (Math.abs(d) >= 0.1) out += d > 0 ? ` · used ${d.toFixed(1)} Ah` : ` · added ${(-d).toFixed(1)} Ah`;
+  }
+  return out;
+}
 
 function durationText(s) {
   if (!s.start || !s.end) return '';
@@ -337,7 +348,7 @@ function buildSessionList() {
     row.innerHTML = `<div><div class="what">${describe(s)}</div>`
       + `<div class="detail">${durationText(s)} · ${s.rows} rows · `
       + (s.kind === 'charge' ? `charging at up to ${fmtNum(-s.minPackI, 0)} A` : `up to ${fmtNum(s.maxPackI, 0)} A`)
-      + ` · lowest ${fmtNum(s.minCell, 3)} V${minCellIdx >= 0 ? ` (cell ${minCellIdx + 1})` : ''} · spread up to ${s.maxSpreadMv} mV</div></div>`
+      + ` · lowest ${fmtNum(s.minCell, 3)} V${minCellIdx >= 0 ? ` (cell ${minCellIdx + 1})` : ''} · spread up to ${s.maxSpreadMv} mV${extrasText(s)}</div></div>`
       + `<div><span class="pill ${s.kind}">${s.kind === 'legacy' ? 'older' : s.kind}</span>${s.demo ? ' <span class="pill">demo</span>' : ''}</div>`;
     row.addEventListener('click', () => openSession(s));
     box.appendChild(row);
@@ -359,7 +370,15 @@ async function openSession(s) {
     showError(e);
     return;
   }
-  const rows = csv.split('\n').filter(l => l && !l.startsWith('timestamp')).map(l => l.split(','));
+  // Columns by header name: firmware v15+ adds ahRem and temp1..tempM, so
+  // positions differ between older and newer files
+  const lines = csv.split('\n');
+  const header = (lines.find(l => l.startsWith('timestamp')) || 'timestamp,packV,packI').trim().split(',');
+  const col = name => header.indexOf(name);
+  const vCol = col('packV') >= 0 ? col('packV') : 1, aCol = col('packI') >= 0 ? col('packI') : 2;
+  let cellCols = header.map((h, i) => /^cell\d+$/.test(h) ? i : -1).filter(i => i >= 0);
+  if (!cellCols.length) cellCols = Array.from({ length: s.cells || 0 }, (_, c) => 3 + c);
+  const rows = lines.filter(l => l && !l.startsWith('timestamp')).map(l => l.split(','));
   // At most ~1500 points per line, so long sessions stay quick on a phone
   const step = Math.max(1, Math.ceil(rows.length / 1500));
   const picked = rows.filter((_, i) => i % step === 0);
@@ -367,7 +386,7 @@ async function openSession(s) {
   const t0 = t[0] || 0;
   const mins = ms => ((ms - t0) / 60000);
   const fmtMin = v => `${v.toFixed(v < 10 ? 1 : 0)} min`;
-  $('detailInfo').textContent = `${durationText(s)} · ${s.rows} rows${step > 1 ? ` (charts show 1 in ${step})` : ''} · pack ${fmtNum(s.minPackV, 1)}–${fmtNum(s.maxPackV, 1)} V · current ${fmtNum(s.minPackI, 0)} to ${fmtNum(s.maxPackI, 0)} A`;
+  $('detailInfo').textContent = `${durationText(s)} · ${s.rows} rows${step > 1 ? ` (charts show 1 in ${step})` : ''} · pack ${fmtNum(s.minPackV, 1)}–${fmtNum(s.maxPackV, 1)} V · current ${fmtNum(s.minPackI, 0)} to ${fmtNum(s.maxPackI, 0)} A${extrasText(s)}`;
 
   if (packChart) packChart.destroy();
   const packOpts = chartOptions('', fmtMin, true);
@@ -377,8 +396,8 @@ async function openSession(s) {
   packChart = new Chart($('packChart'), {
     type: 'line',
     data: { datasets: [
-      { label: 'Pack V', yAxisID: 'y', data: picked.map((r, i) => ({ x: mins(t[i]), y: +r[1] })), borderColor: '#2e8df3', borderWidth: 1.5, pointRadius: 0 },
-      { label: 'Current A', yAxisID: 'y2', data: picked.map((r, i) => ({ x: mins(t[i]), y: +r[2] })), borderColor: '#efe52c', borderWidth: 1.2, pointRadius: 0 },
+      { label: 'Pack V', yAxisID: 'y', data: picked.map((r, i) => ({ x: mins(t[i]), y: +r[vCol] })), borderColor: '#2e8df3', borderWidth: 1.5, pointRadius: 0 },
+      { label: 'Current A', yAxisID: 'y2', data: picked.map((r, i) => ({ x: mins(t[i]), y: +r[aCol] })), borderColor: '#efe52c', borderWidth: 1.2, pointRadius: 0 },
     ] },
     options: packOpts,
   });
@@ -389,7 +408,10 @@ async function openSession(s) {
     const cell = c + 1, hi = watchCells.includes(cell);
     cellSets.push({
       label: `Cell ${cell}`,
-      data: picked.map((r, i) => ({ x: mins(t[i]), y: r[3 + c] === undefined ? null : +r[3 + c] })),
+      data: picked.map((r, i) => {
+        const raw = r[cellCols[c]];
+        return { x: mins(t[i]), y: raw === undefined || raw === '' ? null : +raw };
+      }),
       borderColor: cellColor(cell), borderWidth: hi ? 2 : 0.8, pointRadius: 0, order: hi ? 0 : 1,
     });
   }

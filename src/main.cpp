@@ -25,7 +25,7 @@
 // --- FIRMWARE VERSION ---
 // Bump on every OTA so the dashboard shows which image is actually running.
 // The build timestamp distinguishes rebuilds even if the version isn't bumped.
-static const char *FW_VERSION = "14";
+static const char *FW_VERSION = "15";
 static const char *FW_BUILD = __DATE__ " " __TIME__;
 
 // --- NETWORK CREDENTIAL MANAGEMENT ---
@@ -58,6 +58,7 @@ static const uint32_t CORE_SEND_CELL_NUMS = 56; // ZEVA core -> monitor explicit
 struct BmsModuleState {
 	bool seen[4];
 	uint16_t volts[12];
+	uint8_t temps[2]; // packet 4 (BMS12 V3 doc): °C + 40, 0 = no sensor fitted
 };
 
 static BmsModuleState bmsModules[MAX_BMS_MODULES];
@@ -90,6 +91,8 @@ static const uint32_t EVMS_STATUS_STALE_MS = 3000;
 static uint8_t evmsStatusRaw = EVMS_UNKNOWN;
 static uint8_t evmsError = 0;
 static uint8_t evmsAuxVoltage = 0; // 12V / aux battery, 0.1 V resolution
+static uint16_t evmsAhRemaining = 0; // Broadcast Status bytes 1-2, 0.1 Ah (state of charge)
+static bool haveEvmsAh = false;
 static uint32_t evmsStatusMs = 0;
 
 static uint8_t evmsStatus() {
@@ -149,6 +152,7 @@ static File logFile;                              // the current session's file,
 static char currentSessionId[SESSION_ID_MAX] = ""; // "" = no session open
 static LogMode currentSessionMode = LOG_OFF;
 static int currentSessionCells = -1;
+static int currentSessionTemps = -1;
 static uint32_t lastFlashRowMs = 0;
 // Files written by firmware before v11: one /data.csv plus its sync offset
 // and ID. No longer used: deleted shortly after boot (see removeLegacyDataFiles()).
@@ -625,7 +629,7 @@ static void rescueWifiLoop() {
 	ElegantOTA.loop();
 }
 
-static void writeLogHeader(File &file, int totalCellCount);
+static void writeLogHeader(File &file, int totalCellCount, int tempCount);
 static void bleAbortTransferIfSession(const char *id); // BLE section below
 
 static void sessionCsvPath(const char *id, char *out, size_t size) { snprintf(out, size, "%s/%s.csv", SESSION_DIR, id); }
@@ -716,6 +720,7 @@ static void closeCurrentSession() {
 	strlcpy(id, currentSessionId, sizeof(id));
 	currentSessionId[0] = '\0';
 	currentSessionCells = -1;
+	currentSessionTemps = -1;
 	size_t size = sessionFileSize(id);
 	if (size > 0 && readSessionOffset(id) >= size) {
 		removeSession(id);
@@ -727,7 +732,7 @@ static void closeCurrentSession() {
 
 // Starts a session for `mode` with a header for `cellCount` cells. Only
 // called once the clock is set, so the name always carries a real time.
-static bool startNewSession(LogMode mode, int cellCount) {
+static bool startNewSession(LogMode mode, int cellCount, int tempCount) {
 	closeCurrentSession();
 	LittleFS.mkdir(SESSION_DIR); // no-op if it already exists
 
@@ -747,11 +752,12 @@ static bool startNewSession(LogMode mode, int cellCount) {
 		DebugLog.printf("[Sessions] Couldn't create %s.\n", path);
 		return false;
 	}
-	writeLogHeader(logFile, cellCount);
+	writeLogHeader(logFile, cellCount, tempCount);
 	logFile.flush();
 	strlcpy(currentSessionId, id, sizeof(currentSessionId));
 	currentSessionMode = mode;
 	currentSessionCells = cellCount;
+	currentSessionTemps = tempCount;
 	DebugLog.printf("[Sessions] Started %s.\n", id);
 	return true;
 }
@@ -886,10 +892,19 @@ static void clearReadyModules() {
 	for (int i = 0; i < MAX_BMS_MODULES; ++i) moduleReady[i] = false;
 }
 
-static void writeLogHeader(File &file, int totalCellCount) {
-	file.print("timestamp,packV,packI");
+// Columns (v15): timestamp, packV, packI, ahRem, cell1..cellN, temp1..tempM.
+// ahRem is the EVMS's Ah remaining (state of charge); temp<2k-1> and temp<2k>
+// are module k's two temperature sensors in °C. Either is left empty when not
+// known (no EVMS status / sensor not fitted). Readers find columns by header
+// name, since older files have no ahRem or temp columns.
+static void writeLogHeader(File &file, int totalCellCount, int tempCount) {
+	file.print("timestamp,packV,packI,ahRem");
 	for (int i = 1; i <= totalCellCount; ++i) {
 		file.print(",cell");
+		file.print(i);
+	}
+	for (int i = 1; i <= tempCount; ++i) {
+		file.print(",temp");
 		file.print(i);
 	}
 	file.println();
@@ -954,6 +969,18 @@ static int collectCells(uint16_t *cells) {
 	return count;
 }
 
+// Fills `temps` with the raw temperature bytes (°C + 40, 0 = not fitted) of
+// every module that has cells, two per module, and returns the count
+static int collectTemps(uint8_t *temps) {
+	int count = 0;
+	for (int m = 0; m < MAX_BMS_MODULES; ++m) {
+		if (getModuleCellCount(m) == 0) continue;
+		temps[count++] = bmsModules[m].temps[0];
+		temps[count++] = bmsModules[m].temps[1];
+	}
+	return count;
+}
+
 static bool packChangedSinceLastRow(const uint16_t *cells, int cellCount) {
 	if (!haveLastRow) return true;
 	if (packVoltage != lastRowPackV) return true;
@@ -969,7 +996,7 @@ static bool packChangedSinceLastRow(const uint16_t *cells, int cellCount) {
 // Writes one row of the latest values: to Serial always, and to flash once
 // the clock is set. Timestamps carry milliseconds, since riding rows can be
 // as close as 250 ms apart.
-static void writePackRow(LogMode mode, const uint16_t *cells, int cellCount) {
+static void writePackRow(LogMode mode, const uint16_t *cells, int cellCount, const uint8_t *temps, int tempCount) {
 	struct timeval tv;
 	gettimeofday(&tv, nullptr);
 	time_t rawTime = tv.tv_sec;
@@ -983,8 +1010,18 @@ static void writePackRow(LogMode mode, const uint16_t *cells, int cellCount) {
 	int len = snprintf(buffer, sizeof(buffer), "%s", timeStr);
 	appendPackVoltageValue(buffer, sizeof(buffer), len, packVoltage);
 	appendPackCurrentValue(buffer, sizeof(buffer), len, packCurrent);
+	if (haveEvmsAh && evmsStatus() != EVMS_UNKNOWN) {
+		len += snprintf(buffer + len, sizeof(buffer) - len, ",%u.%u",
+			(unsigned)(evmsAhRemaining / 10), (unsigned)(evmsAhRemaining % 10));
+	} else {
+		len += snprintf(buffer + len, sizeof(buffer) - len, ",");
+	}
 	for (int i = 0; i < cellCount; ++i) {
 		appendCellVoltageValue(buffer, sizeof(buffer), len, cells[i]);
+	}
+	for (int i = 0; i < tempCount; ++i) {
+		if (temps[i]) len += snprintf(buffer + len, sizeof(buffer) - len, ",%d", (int)temps[i] - 40);
+		else len += snprintf(buffer + len, sizeof(buffer) - len, ",");
 	}
 
 	// Always output to the Serial Terminal for instant debugging
@@ -996,8 +1033,9 @@ static void writePackRow(LogMode mode, const uint16_t *cells, int cellCount) {
 		bool newSession = currentSessionId[0] == '\0' || !logFile
 			|| mode != currentSessionMode
 			|| cellCount != currentSessionCells
+			|| tempCount != currentSessionTemps
 			|| millis() - lastFlashRowMs > SESSION_GAP_MS;
-		if (!newSession || startNewSession(mode, cellCount)) {
+		if (!newSession || startNewSession(mode, cellCount, tempCount)) {
 			logFile.println(buffer);
 			logFile.flush(); // Safely saves data to the flash sector
 			lastFlashRowMs = millis();
@@ -1021,6 +1059,8 @@ static void logScheduler() {
 	uint32_t sinceLastRow = millis() - lastRowMs;
 	uint16_t cells[MAX_TOTAL_CELL_COUNT];
 	int cellCount = collectCells(cells);
+	uint8_t temps[MAX_BMS_MODULES * 2];
+	int tempCount = collectTemps(temps);
 
 	bool due;
 	if (mode == LOG_CHARGING) {
@@ -1029,7 +1069,7 @@ static void logScheduler() {
 		if (haveLastRow && sinceLastRow < RIDE_MIN_INTERVAL_MS) return;
 		due = !haveLastRow || sinceLastRow >= RIDE_HEARTBEAT_MS || packChangedSinceLastRow(cells, cellCount);
 	}
-	if (due) writePackRow(mode, cells, cellCount);
+	if (due) writePackRow(mode, cells, cellCount, temps, tempCount);
 }
 
 bool setupCAN() {
@@ -1558,13 +1598,27 @@ static void bleUpdateStatus() {
 	// size and how much of that is confirmed on Drive. ("gen" stays 0 so a
 	// page from before v11 just reports nothing to upload.) "canAgo" =
 	// seconds since the last CAN frame (-1: none since boot); "sleepIn" =
-	// seconds until deep sleep (-1: not counting down).
-	char json[576];
+	// seconds until deep sleep (-1: not counting down). "ah" = Ah remaining
+	// in tenths (-1: unknown); "tLo"/"tHi" = lowest/highest module
+	// temperature in Â°C (-999: none fitted or no pack data).
+	long ahTenths = (haveEvmsAh && evmsStatus() != EVMS_UNKNOWN) ? (long)evmsAhRemaining : -1;
+	int tLo = -999, tHi = -999;
+	if (havePackData && millis() - lastPackDataMs <= PACK_DATA_STALE_MS) {
+		uint8_t temps[MAX_BMS_MODULES * 2];
+		int n = collectTemps(temps);
+		for (int i = 0; i < n; ++i) {
+			if (!temps[i]) continue;
+			int t = (int)temps[i] - 40;
+			if (tLo == -999 || t < tLo) tLo = t;
+			if (tHi == -999 || t > tHi) tHi = t;
+		}
+	}
+	char json[640];
 	int len = snprintf(json, sizeof(json),
 		"{\"fw\":\"%s\",\"ota\":\"%s\",\"time\":%s,\"now\":%ld,\"log\":%s,"
 		"\"gen\":0,\"sess\":%u,\"file\":%u,\"synced\":%u,\"fsFree\":%u,\"heap\":%u,\"minHeap\":%u,"
 		"\"up\":%lu,\"xfer\":%s,\"mtu\":%u,\"upd\":%u,\"evms\":%d,\"evmsErr\":%u,\"aux\":%u,"
-		"\"safe\":%s,\"fs\":%s,\"canAgo\":%ld,\"sleepIn\":%ld,\"rescue\":%s,\"revertedFrom\":\"%s\"}",
+		"\"safe\":%s,\"fs\":%s,\"canAgo\":%ld,\"sleepIn\":%ld,\"rescue\":%s,\"revertedFrom\":\"%s\",\"ah\":%ld,\"tLo\":%d,\"tHi\":%d}",
 		FW_VERSION, otaRunningStateName(), timeSynced ? "true" : "false",
 		(long)time(nullptr), logFile ? "true" : "false",
 		sessionTotals.count, (unsigned)sessionTotals.bytes, (unsigned)sessionTotals.synced, (unsigned)fsFree,
@@ -1573,7 +1627,7 @@ static void bleUpdateStatus() {
 		(unsigned)blePeerMtu, (unsigned)bleOtaState,
 		evmsStatus() == EVMS_UNKNOWN ? -1 : (int)evmsStatus(), (unsigned)evmsError, (unsigned)evmsAuxVoltage,
 		safeMode ? "true" : "false", fsMounted ? "true" : "false", canAgo, sleepCountdownS(),
-		rescueWifiActive ? "true" : "false", revertedFrom.c_str());
+		rescueWifiActive ? "true" : "false", revertedFrom.c_str(), ahTenths, tLo, tHi);
 	if (len > 0 && len < (int)sizeof(json)) {
 		bleStatusChr->setValue((uint8_t *)json, (size_t)len);
 	}
@@ -2202,6 +2256,10 @@ void processBmsMessage(uint32_t packetId, const uint8_t data[8], size_t length) 
 			state.seen[2] = true;
 			break;
 		case 4:
+			if (length >= 2) {
+				state.temps[0] = data[0];
+				state.temps[1] = data[1];
+			}
 			state.seen[3] = true;
 			break;
 		default:
@@ -2228,6 +2286,11 @@ void processBmsMessage(uint32_t packetId, const uint8_t data[8], size_t length) 
 				evmsStatusRaw = data[0] & 0x07;
 				evmsError = data[0] >> 3;
 				evmsStatusMs = millis();
+			}
+			// Bytes 1..2: Ah remaining, 0.1 Ah (big-endian) — state of charge
+			if (length >= 3) {
+				evmsAhRemaining = (uint16_t(data[1]) << 8) | data[2];
+				haveEvmsAh = true;
 			}
 			// Pack voltage is stored in bytes 3..4 (big-endian) per ZEVA EVMS
 			if (length >= 5) {

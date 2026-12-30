@@ -103,6 +103,8 @@
     <dl>
       <dt>Bike</dt><dd id="sBike">–</dd>
       <dt>12V battery</dt><dd id="sAux">–</dd>
+      <dt>Charge left</dt><dd id="sAh">–</dd>
+      <dt>Module temps</dt><dd id="sTemp">–</dd>
       <dt>Firmware</dt><dd id="sFw">–</dd>
       <dt>Logger clock</dt><dd id="sClock">–</dd>
       <dt>Logging</dt><dd id="sLog">–</dd>
@@ -410,6 +412,8 @@ function showStatus(s) {
   // using a cached copy of an older layout (see BLE_GATT_LAYOUT_VERSION).
   const fw = parseInt(s.fw, 10) || 0;
   $('staleGatt').hidden = !((fw >= 6 && !ch.commit) || (fw >= 7 && !ch.ota));
+  $('sAh').textContent = '–';
+  $('sTemp').textContent = '–';
   if (s.evms === undefined) {
     $('sBike').textContent = 'Needs firmware v10';
     $('sAux').textContent = '–';
@@ -421,6 +425,9 @@ function showStatus(s) {
     $('sBike').textContent = (EVMS_STATES[s.evms] || `state ${s.evms}`) + err;
     $('sBike').className = s.evmsErr ? 'warn' : '';
     $('sAux').textContent = s.aux ? `${(s.aux / 10).toFixed(1)} V` : '–';
+    $('sAh').textContent = s.ah !== undefined && s.ah >= 0 ? `${(s.ah / 10).toFixed(1)} Ah` : '–';
+    $('sTemp').textContent = s.tLo === undefined || s.tLo === -999 ? '–'
+      : (s.tLo === s.tHi ? `${s.tLo} °C` : `${s.tLo} to ${s.tHi} °C`);
   }
   $('sFw').textContent = `v${s.fw} · ${s.ota}`;
   if (s.time) {
@@ -757,7 +764,9 @@ async function shareCopy() {
 }
 
 // --- Drive (Apps Script) ---
-const SCRIPT_VERSION_NEEDED = 2;
+// v4 reads CSV columns by header name; v3 would misread the ahRem and temp
+// columns that firmware v15 writes
+const SCRIPT_VERSION_NEEDED = 4;
 let scriptCheckedUrl = null;
 
 // An old Code.gs would append session data into data.csv, so check first
@@ -771,7 +780,7 @@ async function checkScriptVersion(baseUrl) {
   }
   const m = /^UPLOAD_READY v(\d+)/.exec(text);
   if (!m || +m[1] < SCRIPT_VERSION_NEEDED) {
-    throw new Error('Your Apps Script needs the new Code.gs (one file per ride and charge) before syncing. Nothing was uploaded. See the README, "Google Apps Script upload endpoint".');
+    throw new Error('Your Apps Script needs the latest Code.gs (v4) before syncing. Nothing was uploaded. See the README, "Google Apps Script upload endpoint".');
   }
   scriptCheckedUrl = baseUrl;
 }
