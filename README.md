@@ -103,11 +103,12 @@ Timestamps in rows logged before firmware v5 are an hour off for most of the yea
 ## Boot sequence
 1. Start the boot watchdog and decide whether this is a [safe-mode](#boot-watchdog-and-safe-mode) boot.
 2. Mount flash (skipped in safe mode). Nothing else touches storage during boot.
-3. Try connecting to home WiFi (≤10s). If found, set the clock via NTP, then disconnect. (Skipped in safe mode.)
-4. Start the `ZEVA CAN` access point at `10.1.1.1` and the web dashboard + WiFi OTA server.
-5. Initialize CAN.
-6. Start Bluetooth advertising.
-7. About 10 s later, from `loop()`: storage housekeeping — delete pre-v11 files and sessions that are already fully synced.
+3. Initialize CAN and start Bluetooth advertising — about a second after power-on, so logging and the phone page are ready straight away.
+4. Start looking for home WiFi **in the background** (from `loop()`, up to 10 s): if found, set the clock by NTP (up to 15 s), then disconnect. Meanwhile the phone page can already connect and set the clock itself; whichever comes first wins. (Skipped in safe mode.)
+5. When that finishes, start the `ZEVA CAN` access point at `10.1.1.1` with the web dashboard + WiFi OTA server — within about 25 s of power-on at worst, immediately in safe mode.
+6. About 10 s after boot: storage housekeeping — delete pre-v11 files and sessions that are already fully synced.
+
+Before v12, the home-WiFi check blocked startup, so Bluetooth and CAN only started 10–25 s after power-on (the start of a ride wasn't logged, and the page couldn't find the logger yet).
 
 If home WiFi isn't in range at boot, the clock stays unset until the phone page connects and sends the time. Until then nothing is written to flash — CAN data still prints to Serial — since row timestamps and session names are wall-clock based. The first row after the clock is set starts a new session.
 

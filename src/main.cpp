@@ -2,6 +2,7 @@
 #include <LittleFS.h>
 #include <driver/twai.h>
 #include <time.h>
+#include <esp_sntp.h>
 
 #include <WiFi.h>
 #include <WebServer.h>
@@ -39,12 +40,6 @@ const char* ntpServer = "pool.ntp.org";
 // (The old configTime(10h, 3600) form produced "UTC-10DST", which newlib
 // expands with *US* DST dates — so timestamps were an hour off most of the year.)
 static const char *TIMEZONE = "AEST-10AEDT,M10.1.0,M4.1.0/3";
-static const int NTP_SYNC_MAX_ATTEMPTS = 3;
-static const uint32_t NTP_SYNC_TIMEOUT_MS = 4000; // 1000ms was too short for a real DNS lookup + UDP round trip
-// WiFi is busiest right after association (DHCP, ARP) in its own background
-// task, independent of our sequential code — a brief pause lets DHCP finish
-// before NTP and other network traffic starts.
-static const uint32_t WIFI_SETTLE_DELAY_MS = 500;
 
 
 const char index_html[] PROGMEM = R"rawliteral(
@@ -1111,25 +1106,72 @@ bool setupCAN() {
 	return true;
 }
 
-static bool syncTimeFromNTP() {
-	for (int attempt = 1; attempt <= NTP_SYNC_MAX_ATTEMPTS; ++attempt) {
-		DebugLog.printf("Syncing calendar time from internet NTP (attempt %d/%d)...\n", attempt, NTP_SYNC_MAX_ATTEMPTS);
-		// Re-issued each attempt, not just re-waited on: a single lost NTP
-		// packet would otherwise leave nothing to retry within the timeout.
-		configTzTime(TIMEZONE, ntpServer);
+// --- HOME WIFI CLOCK CHECK (in the background) ---
+// After power-up, if home WiFi is in range, connect briefly to set the clock
+// by NTP, then disconnect and start the access point. This runs from loop()
+// as a small state machine rather than blocking setup(), so CAN logging and
+// Bluetooth are up within about a second of power-on: the phone page can
+// connect (and set the clock itself) while this is still looking, and
+// whichever sets the clock first wins. The access point waits until this
+// finishes, since the radio is in station mode meanwhile.
+enum HomeWifiState { HOME_WIFI_CONNECTING, HOME_WIFI_NTP, HOME_WIFI_DONE };
+static const uint32_t HOME_WIFI_CONNECT_TIMEOUT_MS = 10000;
+static const uint32_t HOME_WIFI_NTP_TIMEOUT_MS = 15000;
+static HomeWifiState homeWifiState = HOME_WIFI_DONE;
+static uint32_t homeWifiStepMs = 0;
+static volatile bool ntpSynced = false; // set from the SNTP task
 
-		struct tm timeinfo;
-		if (getLocalTime(&timeinfo, NTP_SYNC_TIMEOUT_MS)) {
-			DebugLog.println("System time synchronized successfully!");
-			return true;
-		}
+static void onNtpSync(struct timeval *tv) {
+	ntpSynced = true;
+}
 
-		if (attempt < NTP_SYNC_MAX_ATTEMPTS) {
-			delay(500);
-		}
+// Call from setup(). Skipped in safe mode: straight to the access point.
+static void homeWifiBegin() {
+	if (safeMode) {
+		startAccessPoint();
+		homeWifiState = HOME_WIFI_DONE;
+		return;
 	}
-	DebugLog.println("NTP Sync timed out after multiple attempts.");
-	return false;
+	WiFi.mode(WIFI_STA);
+	WiFi.begin(home_ssid, home_password);
+	homeWifiState = HOME_WIFI_CONNECTING;
+	homeWifiStepMs = millis();
+	DebugLog.println("Looking for home WiFi in the background (10 s)...");
+}
+
+static void homeWifiFinish(const char *why) {
+	DebugLog.println(why);
+	if (sntp_enabled()) sntp_stop();
+	startAccessPoint(); // also drops the home WiFi connection
+	homeWifiState = HOME_WIFI_DONE;
+}
+
+// Call every loop()
+static void homeWifiLoop() {
+	switch (homeWifiState) {
+		case HOME_WIFI_CONNECTING:
+			if (WiFi.status() == WL_CONNECTED) {
+				DebugLog.println("Home WiFi found; setting the clock by NTP...");
+				ntpSynced = false;
+				sntp_set_time_sync_notification_cb(onNtpSync);
+				configTzTime(TIMEZONE, ntpServer);
+				homeWifiState = HOME_WIFI_NTP;
+				homeWifiStepMs = millis();
+			} else if (millis() - homeWifiStepMs > HOME_WIFI_CONNECT_TIMEOUT_MS) {
+				homeWifiFinish("Home WiFi not found.");
+			}
+			break;
+		case HOME_WIFI_NTP:
+			if (ntpSynced) {
+				timeSynced = true; // the next row logged starts a session if none is open
+				homeWifiFinish("Clock set by NTP.");
+			} else if (millis() - homeWifiStepMs > HOME_WIFI_NTP_TIMEOUT_MS) {
+				homeWifiFinish("NTP timed out.");
+			}
+			break;
+		case HOME_WIFI_DONE:
+			break;
+	}
 }
 
 
@@ -1986,7 +2028,7 @@ static void bleLoop() {
 void setup() {
 	Serial.begin(115200);
 	bootGuardBegin(); // the watchdog covers everything from here on
-	delay(1000);
+	delay(100);
 	otaSafetyBegin(); // before anything that could hang, so the rollback deadline covers it
 
 	// Local time rules apply however the clock ends up being set (NTP or phone)
@@ -2020,39 +2062,24 @@ void setup() {
 		allowSlowStorageWork(false);
 	}
 
-	// 0. If home WiFi is in range, connect briefly just to set the clock by
-	// NTP. Skipped in safe mode, to get Bluetooth and the access point up
-	// as soon as possible.
-	if (!safeMode) {
-		WiFi.mode(WIFI_STA);
-		DebugLog.print("Checking for Home Wi-Fi (10s timeout)");
-		WiFi.begin(home_ssid, home_password);
-
-		int homeAttemptCounter = 0;
-		while (WiFi.status() != WL_CONNECTED && homeAttemptCounter < 20) {
-			delay(500);
-			feedWatchdog();
-			DebugLog.print(".");
-			homeAttemptCounter++;
-		}
-
-		if (WiFi.status() == WL_CONNECTED) {
-			DebugLog.println("\nHome Wi-Fi found.");
-			delay(WIFI_SETTLE_DELAY_MS); // let association/DHCP traffic settle
-			timeSynced = syncTimeFromNTP();
-			WiFi.disconnect();
-			delay(200);
-		} else {
-			DebugLog.println("\nHome Wi-Fi not found at boot.");
-		}
-		feedWatchdog();
+	// CAN and Bluetooth first, so logging and the phone page are ready about
+	// a second after power-on.
+	DebugLog.println("ZEVA ESP32 CAN cell voltage logger");
+	memset(bmsModules, 0, sizeof(bmsModules));
+	if (!setupCAN()) {
+		DebugLog.println("CAN initialization failed. Check CAN wiring and transceiver.");
 	}
-
-	// 1. Host our own access point for the dashboard and WiFi OTA updates
-	startAccessPoint();
+	feedWatchdog();
+	bleBegin();
 	feedWatchdog();
 
-	// 2. Mount local system web routes
+	// Then WiFi: look for home WiFi in the background to set the clock; the
+	// access point starts when that finishes (straight away in safe mode).
+	// See HOME WIFI CLOCK CHECK.
+	homeWifiBegin();
+	feedWatchdog();
+
+	// Web routes for the access point's dashboard and WiFi OTA
 	server.on("/", HTTP_GET, [](){
 		otaNoteClientSeen();
 		// Never cache: after an OTA the browser must fetch the new page
@@ -2111,27 +2138,9 @@ void setup() {
 		server.send(200, "application/json", json);
 	});
 
-	// 3. Initialize the WebOTA Dashboard Interface and Start Server
 	ElegantOTA.begin(&server);
 	server.begin();
-	DebugLog.println("Web Server initialized.");
-
-	DebugLog.println("ZEVA ESP32 CAN cell voltage logger");
-	DebugLog.println("Waiting for CAN data...");
-
-	if (!setupCAN()) {
-		DebugLog.println("CAN initialization failed. Check CAN wiring and transceiver.");
-	}
-
-	// Sessions are created by the first row logged once the clock is set
-	if (fsMounted && !timeSynced) {
-		DebugLog.println("Time not synced at boot; logging starts once a phone sets the clock over BLE.");
-	}
-
-	memset(bmsModules, 0, sizeof(bmsModules));
-	feedWatchdog();
-
-	bleBegin();
+	DebugLog.println("Web Server initialized. Waiting for CAN data; rows are logged once the clock is set (home WiFi or the phone).");
 	feedWatchdog();
 
 	Serial.printf("[Heap] End of setup — free: %u, largest block: %u\n",
@@ -2255,6 +2264,7 @@ void processBmsMessage(uint32_t packetId, const uint8_t data[8], size_t length) 
 
 void loop() {
 	bootGuardLoop(); // feeds the watchdog; clears the failed-boot count once this boot has run a minute
+	homeWifiLoop();
 	storageMaintenance();
 
 	// 1. Continuous high-speed CAN packet processing
