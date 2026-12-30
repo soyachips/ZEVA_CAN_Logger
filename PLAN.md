@@ -2,7 +2,7 @@
 
 What's done, what's been checked on real hardware, and what's still outstanding. Kept up to date as work happens; see the [README](README.md) for how everything works.
 
-*Last updated: 31 Dec 2026. Latest firmware: v15 (built, not yet on the board).*
+*Last updated: 31 Dec 2026. Latest firmware: v16 (built, not yet on the board).*
 
 ## Right now: the logger is unreachable
 v11 ran fine and was confirmed, then hung at startup before WiFi or Bluetooth came up (steady 0.15 W, no radio) — no over-the-air way back in. Firmware v12+ adds a boot watchdog and safe mode so this can't happen again, but getting v13 onto the board needs a cable once.
@@ -11,16 +11,16 @@ v11 ran fine and was confirmed, then hung at startup before WiFi or Bluetooth ca
 - [ ] Wire it: adapter TX → board RX0, adapter RX → board TX0, GND → GND
 - [ ] Capture the v11 boot log (`pio device monitor -p COMx -b 115200`, press EN) to confirm where it hangs
 - [ ] Erase stored data (old data isn't needed): `pio pkg exec -p tool-esptoolpy -- esptool.py --chip esp32s3 --port COMx erase_region 0x410000 0xBE0000`
-- [ ] Flash v15: `pio run -e esp32s3 -t upload --upload-port COMx` (BOOT/EN sequence if needed; image also saved at `.pio/recovery/firmware-v15.bin`; v14 without the new columns is at `firmware-v14.bin`)
-- [ ] Check it comes up: Bluetooth within ~1 s, page connects, `v15 · valid`; WiFi is off in normal use (rescue WiFi only on request or in safe mode)
+- [ ] Flash v16: `pio run -e esp32s3 -t upload --upload-port COMx` (BOOT/EN sequence if needed; image also saved at `.pio/recovery/firmware-v16.bin`)
+- [ ] Check it comes up: Bluetooth within ~1 s, page connects, `v16 · valid`, and the page logs "Logger timezone set from this phone"; WiFi is off in normal use (rescue WiFi only on request or in safe mode)
 - [ ] Deliberate safe-mode test (a test build that hangs at boot should come up in safe mode after 3 resets, with the page's banner and **Erase stored data** working)
 
 ## Bench tests (after recovery)
 - [ ] **Sleep now (test)** on the Status card: note the sleep power on the bench supply (expect ~0.12–0.18 W with the SN65HVD230 module)
 - [ ] Confirm it wakes on CAN traffic (needs a CAN source), or at least that a power-cycle brings it back
-- [ ] A Bluetooth firmware update from v15 still works (install v15 again, or a version bump)
+- [ ] A Bluetooth firmware update from v16 still works (install v16 again, or a version bump)
 - [ ] **Start rescue WiFi** from the page: `ZEVA CAN` appears, `10.1.1.1` shows the rescue page, a WiFi install via `/update` works and confirms
-- [ ] Automatic revert: once v15 has started cleanly 5 times (known good), install a test build that hangs at boot — after 3 watchdog resets it should switch back to v15 by itself, and the page should show "Running the previous firmware"
+- [ ] Automatic revert: once v16 has started cleanly 5 times (known good), install a test build that hangs at boot — after 3 watchdog resets it should switch back to v16 by itself, and the page should show "Running the previous firmware"
 
 ## Bike tests
 - [ ] Wire the logger to the bike's always-on 12V (check the board's input is rated for automotive 12V; add a TVS diode if unsure)
@@ -35,7 +35,9 @@ v11 ran fine and was confirmed, then hung at startup before WiFi or Bluetooth ca
 
 ## Google side
 - [x] Upload script (CAN Logger project) on Code.gs v4, `DRIVE_FOLDER_ID` set — **Test connection** shows v4 (31 Dec 2026)
+- [ ] Update the upload script to Code.gs v5 (paste, Deploy > Manage deployments > New version): "under load" and resistance scale with each ride's peak current. Not required to sync, but sessions uploaded before it keep the old fixed-threshold figures
 - [x] History project updated to the v15 `History.html` (temperature and Ah in the session list and detail) — deployed 31 Dec 2026
+- [ ] Paste the updated `History.html` (new "Under load" note and threshold guidance) and deploy a new version
 - [x] History page project deployed "Only myself", title "ZEVA BMS Cell Health"
 - [x] Old `data.csv` imported (it held one ride: 14 Sep 2026)
 - [ ] Paste the latest `Code.gs` (fast `createDemoData`) if not done yet
@@ -92,6 +94,7 @@ Verified on the real board unless noted.
 - **Firmware updates over Bluetooth** (v7–v9): ~11 KB/s, about 2 minutes; iOS feature-cache refresh (v8) verified
 - **EVMS state and logging rules** (v10): Running / Charging / 12V decoded; ~11× less data — replayed against a real ride
 - **One file per ride and charge, home WiFi sync removed** (v11): Apps Script v2, no duplicate rows — simulated end to end (v11 then hung on the board, see above)
+- **Ready to share with other ZEVA owners** (v16, Code.gs v5): module IDs needn't start at 0 or be consecutive; timezone comes from the phone (checked against 12 real zones); "under load" and the resistance figure scale with each ride's peak current (checked on the real ride and the same ride scaled to a tenth of the current); README "Using this on your own bike" — built and simulated, not yet on the board
 - **Module temperatures and state of charge in every row** (v15, Code.gs v4) — built and simulated, not yet on the board
 - **Bluetooth-only with rescue WiFi, and automatic revert to the previous firmware** (v14) — built, not yet on the board
 - **Boot watchdog, safe mode, erase from the page, CAN and Bluetooth first at startup** (v12) — built, not yet on the board

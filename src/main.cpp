@@ -25,7 +25,7 @@
 // --- FIRMWARE VERSION ---
 // Bump on every OTA so the dashboard shows which image is actually running.
 // The build timestamp distinguishes rebuilds even if the version isn't bumped.
-static const char *FW_VERSION = "15";
+static const char *FW_VERSION = "16";
 static const char *FW_BUILD = __DATE__ " " __TIME__;
 
 // --- NETWORK CREDENTIAL MANAGEMENT ---
@@ -40,7 +40,58 @@ const char* ntpServer = "pool.ntp.org";
 // local timestamps are right whichever way the clock gets set (NTP or phone).
 // (The old configTime(10h, 3600) form produced "UTC-10DST", which newlib
 // expands with *US* DST dates — so timestamps were an hour off most of the year.)
+// From v16 this is only the default: the page sends the phone's own rules
+// ("tz <POSIX string>") on connect, and the logger keeps them (NVS "cfg"/"tz")
+// for every later boot. A build can set its own default with SECRET_TIMEZONE.
+#ifdef SECRET_TIMEZONE
+static const char *TIMEZONE = SECRET_TIMEZONE;
+#else
 static const char *TIMEZONE = "AEST-10AEDT,M10.1.0,M4.1.0/3";
+#endif
+static char currentTz[64] = "";
+
+static bool validTzString(const char *tz) {
+	size_t n = strlen(tz);
+	if (n < 4 || n >= sizeof(currentTz)) return false;
+	for (size_t i = 0; i < n; ++i) {
+		char c = tz[i];
+		if (!(isalnum((unsigned char)c) || strchr("+-,.:/<>", c))) return false;
+	}
+	return isalpha((unsigned char)tz[0]) || tz[0] == '<';
+}
+
+static void applyTimezone(const char *tz) {
+	strlcpy(currentTz, tz, sizeof(currentTz));
+	setenv("TZ", currentTz, 1);
+	tzset();
+}
+
+// At boot: the saved timezone if there is one, otherwise the default
+static void loadTimezone() {
+	Preferences prefs;
+	String saved;
+	if (prefs.begin("cfg", true)) {
+		saved = prefs.getString("tz", "");
+		prefs.end();
+	}
+	applyTimezone(saved.length() && validTzString(saved.c_str()) ? saved.c_str() : TIMEZONE);
+}
+
+// "tz <POSIX string>" from the page: apply and remember it (if it changed)
+static void setTimezoneFromPhone(const char *tz) {
+	if (!validTzString(tz)) {
+		Serial.printf("[TZ] Ignored invalid timezone: %s\n", tz);
+		return;
+	}
+	if (strcmp(tz, currentTz) == 0) return;
+	applyTimezone(tz);
+	Preferences prefs;
+	if (prefs.begin("cfg", false)) {
+		prefs.putString("tz", tz);
+		prefs.end();
+	}
+	Serial.printf("[TZ] Timezone set from phone: %s\n", tz);
+}
 
 
 static const gpio_num_t CAN_TX_PIN = GPIO_NUM_12;
@@ -63,6 +114,21 @@ struct BmsModuleState {
 
 static BmsModuleState bmsModules[MAX_BMS_MODULES];
 static bool moduleReady[MAX_BMS_MODULES] = { false };
+// When each module last sent anything (0 = never). A module counts as part
+// of the pack while it has reported within MODULE_PRESENT_MS, so module IDs
+// needn't start at 0 or be consecutive (v16; before, a gap in the IDs meant
+// nothing was ever logged).
+static uint32_t moduleLastSeenMs[MAX_BMS_MODULES] = { 0 };
+static uint32_t firstBmsPacketMs = 0;
+static const uint32_t MODULE_PRESENT_MS = 3000;
+// After the first BMS packet, wait this long before the first snapshot so
+// every module has had a chance to report (otherwise the first row could
+// hold only the modules that happened to answer first)
+static const uint32_t MODULE_SETTLE_MS = 2000;
+
+static bool modulePresent(int m) {
+	return moduleLastSeenMs[m] != 0 && millis() - moduleLastSeenMs[m] <= MODULE_PRESENT_MS;
+}
 static uint8_t bmsCellCounts[MAX_BMS_MODULES] = { 0 };
 static bool haveBmsCellCounts = false;
 
@@ -870,22 +936,26 @@ static uint8_t countUsedModuleCells(const BmsModuleState &state) {
 // Most cells the pack can report (16 modules x 12 cells)
 static const int MAX_TOTAL_CELL_COUNT = MAX_BMS_MODULES * 12;
 
+// Cells a module contributes: 0 if it isn't currently reporting, so a module
+// that drops off the bus isn't logged with stale voltages
 static uint8_t getModuleCellCount(uint8_t moduleId) {
+	if (!modulePresent(moduleId)) return 0;
 	if (haveBmsCellCounts)
 		return bmsCellCounts[moduleId];
 	return countUsedModuleCells(bmsModules[moduleId]);
 }
 
-static bool readyPackIsContiguous() {
-	int maxModule = -1;
+// A complete snapshot: every module currently reporting has sent a full set
+// of packets since the last snapshot. Works for any set of module IDs.
+static bool packSnapshotComplete() {
+	if (millis() - firstBmsPacketMs < MODULE_SETTLE_MS) return false;
+	bool any = false;
 	for (int i = 0; i < MAX_BMS_MODULES; ++i) {
-		if (moduleReady[i]) maxModule = i;
-	}
-	if (maxModule < 0) return false;
-	for (int i = 0; i <= maxModule; ++i) {
+		if (!modulePresent(i)) continue;
 		if (!moduleReady[i]) return false;
+		any = true;
 	}
-	return true;
+	return any;
 }
 
 static void clearReadyModules() {
@@ -1147,7 +1217,7 @@ static void homeWifiLoop() {
 				DebugLog.println("Home WiFi found; setting the clock by NTP...");
 				ntpSynced = false;
 				sntp_set_time_sync_notification_cb(onNtpSync);
-				configTzTime(TIMEZONE, ntpServer);
+				configTzTime(currentTz, ntpServer);
 				homeWifiState = HOME_WIFI_NTP;
 				homeWifiStepMs = millis();
 			} else if (millis() - homeWifiStepMs > HOME_WIFI_CONNECT_TIMEOUT_MS) {
@@ -1613,12 +1683,12 @@ static void bleUpdateStatus() {
 			if (tHi == -999 || t > tHi) tHi = t;
 		}
 	}
-	char json[640];
+	char json[704];
 	int len = snprintf(json, sizeof(json),
 		"{\"fw\":\"%s\",\"ota\":\"%s\",\"time\":%s,\"now\":%ld,\"log\":%s,"
 		"\"gen\":0,\"sess\":%u,\"file\":%u,\"synced\":%u,\"fsFree\":%u,\"heap\":%u,\"minHeap\":%u,"
 		"\"up\":%lu,\"xfer\":%s,\"mtu\":%u,\"upd\":%u,\"evms\":%d,\"evmsErr\":%u,\"aux\":%u,"
-		"\"safe\":%s,\"fs\":%s,\"canAgo\":%ld,\"sleepIn\":%ld,\"rescue\":%s,\"revertedFrom\":\"%s\",\"ah\":%ld,\"tLo\":%d,\"tHi\":%d}",
+		"\"safe\":%s,\"fs\":%s,\"canAgo\":%ld,\"sleepIn\":%ld,\"rescue\":%s,\"revertedFrom\":\"%s\",\"ah\":%ld,\"tLo\":%d,\"tHi\":%d,\"tz\":\"%s\"}",
 		FW_VERSION, otaRunningStateName(), timeSynced ? "true" : "false",
 		(long)time(nullptr), logFile ? "true" : "false",
 		sessionTotals.count, (unsigned)sessionTotals.bytes, (unsigned)sessionTotals.synced, (unsigned)fsFree,
@@ -1627,7 +1697,7 @@ static void bleUpdateStatus() {
 		(unsigned)blePeerMtu, (unsigned)bleOtaState,
 		evmsStatus() == EVMS_UNKNOWN ? -1 : (int)evmsStatus(), (unsigned)evmsError, (unsigned)evmsAuxVoltage,
 		safeMode ? "true" : "false", fsMounted ? "true" : "false", canAgo, sleepCountdownS(),
-		rescueWifiActive ? "true" : "false", revertedFrom.c_str(), ahTenths, tLo, tHi);
+		rescueWifiActive ? "true" : "false", revertedFrom.c_str(), ahTenths, tLo, tHi, currentTz);
 	if (len > 0 && len < (int)sizeof(json)) {
 		bleStatusChr->setValue((uint8_t *)json, (size_t)len);
 	}
@@ -1915,6 +1985,8 @@ static void bleHandleCommand(char source, const char *cmd) {
 		settimeofday(&tv, nullptr);
 		timeSynced = true; rtcClockValid = true; // the next row logged starts a session if none is open
 		DebugLog.printf("[BLE] Clock set from phone (%lld).\n", epoch);
+	} else if (strncmp(cmd, "tz ", 3) == 0) {
+		setTimezoneFromPhone(cmd + 3);
 	} else if (strcmp(cmd, "list") == 0) {
 		bleStartListStream();
 	} else if (strncmp(cmd, "get ", 4) == 0) {
@@ -2149,8 +2221,7 @@ void setup() {
 	otaSafetyBegin(); // before anything that could hang, so the rollback deadline covers it
 
 	// Local time rules apply however the clock ends up being set (NTP or phone)
-	setenv("TZ", TIMEZONE, 1);
-	tzset();
+	loadTimezone();
 
 	// Mount flash storage and the debug log first, before any WiFi activity,
 	// so the boot/connectivity sequence below gets captured to /log.txt even
@@ -2235,6 +2306,10 @@ void processBmsMessage(uint32_t packetId, const uint8_t data[8], size_t length) 
 		}
 
 		BmsModuleState &state = bmsModules[moduleId];
+		if (packetType >= 1 && packetType <= 4) {
+			if (firstBmsPacketMs == 0) firstBmsPacketMs = millis();
+			moduleLastSeenMs[moduleId] = millis();
+		}
 
 		switch (packetType) {
 		case 1:
@@ -2268,7 +2343,7 @@ void processBmsMessage(uint32_t packetId, const uint8_t data[8], size_t length) 
 
 	if (state.seen[0] && state.seen[1] && state.seen[2] && state.seen[3]) {
 		moduleReady[moduleId] = true;
-		if (readyPackIsContiguous()) {
+		if (packSnapshotComplete()) {
 			// A complete snapshot: logScheduler() decides whether it's a row
 			havePackData = true;
 			lastPackDataMs = millis();

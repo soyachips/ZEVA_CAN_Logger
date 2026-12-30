@@ -18,16 +18,28 @@
 // Version 4 (firmware v15+): reads columns by header name, so files with the
 // ahRem (Ah remaining) and temp1..tempM (module temperature) columns are
 // understood; each session also records its temperature range and Ah.
-var SCRIPT_VERSION = 4;
+// Version 5: "under load" scales with each ride's peak current (see LOAD_FRACTION).
+var SCRIPT_VERSION = 5;
 var SESSION_ID_PATTERN = /^(\d{8})-(\d{6})-(ride|charge|legacy)-([0-9a-f]{4,8})$/;
 var INDEX_NAME = 'sessions-index.json';
 var STATS_FOLDER = 'stats';
 
 // Cell health thresholds (see healthOf_)
 var REST_CURRENT_A = 2;    // |current| below this counts as "at rest"
-var LOAD_CURRENT_A = 30;   // discharge current at or above this counts as "under load"
+// "Under load" (v5 of this script) scales with each ride: rows whose current
+// is in the top part of that ride's own peak, so it works for any pack size.
+// Rows are grouped into LOAD_BIN_A bands as they arrive (the peak isn't known
+// until the ride ends); the figure uses the bands at or above LOAD_FRACTION
+// of the ride's peak discharge current.
+var LOAD_FRACTION = 0.6;
+var LOAD_BIN_A = 5;
+var MIN_LOAD_PEAK_A = 10;  // rides that never pull this much get no load figure
+var LOAD_CURRENT_A = 30;   // fixed threshold, only for sessions started under script v4 or earlier
 var TAIL_ROWS = 10;        // rows averaged for the end-of-session (end of charge) offset
-var MIN_CURRENT_STD_A = 10; // current must vary at least this much to estimate resistance
+// Current must vary at least this much (standard deviation) to estimate
+// resistance: a fraction of the session's peak current, so it suits any pack
+var MIN_CURRENT_STD_FRACTION = 0.05;
+var MIN_CURRENT_STD_A = 1;   // and never less than this
 
 // The page calls this first: it proves the URL works and that this script is
 // new enough for per-session uploads (an old one would append session data
@@ -132,7 +144,8 @@ function sessionFileName_(match) {
 //           cell (or a bad connection to it) shows up as clearly positive.
 //   restMv  average offset from the median at rest (|current| < 2 A), in mV.
 //           Persistently low suggests lost capacity or self-discharge.
-//   loadMv  average offset from the median under load (>= 30 A discharge), mV.
+//   loadMv  average offset from the median under load, mV: rows at or above
+//           60% of the ride's own peak discharge current (see LOAD_FRACTION).
 //   minV    lowest voltage the cell reached.
 //   endMv   average offset over the session's last 10 rows, mV (for a charge:
 //           where each cell finished relative to the others).
@@ -181,7 +194,7 @@ function newStats_(id, kind) {
     // regression of (cell - median) on current: n, sum I, sum I^2, and per
     // cell sum D and sum D*I
     n: 0, sI: 0, sII: 0, sD: [], sDI: [],
-    restN: 0, restD: [], loadN: 0, loadD: [],
+    restN: 0, restD: [], loadBins: {},
     minV: [], maxV: [], tail: [],
     layout: null,
     tN: 0, tSum: 0, tMin: null, tMax: null,
@@ -262,9 +275,13 @@ function foldRows_(st, text) {
     var med = median_(cells);
     var lo = cells[0], hi = cells[0], d = [];
     st.n++; st.sI += a; st.sII += a * a;
-    var atRest = Math.abs(a) < REST_CURRENT_A, underLoad = a >= LOAD_CURRENT_A;
+    var atRest = Math.abs(a) < REST_CURRENT_A;
+    // Sessions started under script v4 or earlier keep the fixed threshold
+    var binned = !!st.loadBins, underLoad = !binned && a >= LOAD_CURRENT_A;
+    var bin = binned && a > 0 ? (st.loadBins[Math.floor(a / LOAD_BIN_A)] = st.loadBins[Math.floor(a / LOAD_BIN_A)] || { n: 0, d: [] }) : null;
     if (atRest) st.restN++;
-    if (underLoad) st.loadN++;
+    if (underLoad) st.loadN = (st.loadN || 0) + 1;
+    if (bin) bin.n++;
     for (var k = 0; k < cells.length; k++) {
       var x = cells[k], dk = x - med;
       lo = Math.min(lo, x); hi = Math.max(hi, x);
@@ -272,7 +289,8 @@ function foldRows_(st, text) {
       st.sD[k] = (st.sD[k] || 0) + dk;
       st.sDI[k] = (st.sDI[k] || 0) + dk * a;
       if (atRest) st.restD[k] = (st.restD[k] || 0) + dk;
-      if (underLoad) st.loadD[k] = (st.loadD[k] || 0) + dk;
+      if (underLoad) { st.loadD = st.loadD || []; st.loadD[k] = (st.loadD[k] || 0) + dk; }
+      if (bin) bin.d[k] = (bin.d[k] || 0) + dk;
       st.minV[k] = minOf_(st.minV[k] === undefined ? null : st.minV[k], x);
       st.maxV[k] = maxOf_(st.maxV[k] === undefined ? null : st.maxV[k], x);
     }
@@ -289,15 +307,34 @@ function round_(x, places) {
   return Math.round(x * f) / f;
 }
 
+// Rows and per-cell offset sums counted as "under load" for a session
+function loadTotals_(st) {
+  if (!st.loadBins) return { n: st.loadN || 0, d: st.loadD || [] };
+  var out = { n: 0, d: [] };
+  var peak = st.maxPackI;
+  if (peak === null || peak === undefined || peak < MIN_LOAD_PEAK_A) return out;
+  var threshold = LOAD_FRACTION * peak;
+  Object.keys(st.loadBins).forEach(function (key) {
+    if ((+key + 0.5) * LOAD_BIN_A < threshold) return; // band's middle below the threshold
+    var b = st.loadBins[key];
+    out.n += b.n;
+    for (var k = 0; k < b.d.length; k++) out.d[k] = (out.d[k] || 0) + (b.d[k] || 0);
+  });
+  return out;
+}
+
 function healthOf_(st) {
   var cells = st.cells, h = { relIR: [], restMv: [], loadMv: [], minV: [], endMv: [] };
+  var load = loadTotals_(st);
   var den = st.n * st.sII - st.sI * st.sI; // n^2 * variance of current
-  var irOk = st.n >= 20 && den > st.n * st.n * MIN_CURRENT_STD_A * MIN_CURRENT_STD_A;
+  var peakAbs = Math.max(Math.abs(st.maxPackI || 0), Math.abs(st.minPackI || 0));
+  var minStd = Math.max(MIN_CURRENT_STD_A, MIN_CURRENT_STD_FRACTION * peakAbs);
+  var irOk = st.n >= 20 && den > st.n * st.n * minStd * minStd;
   for (var k = 0; k < cells; k++) {
     var slope = irOk ? (st.n * (st.sDI[k] || 0) - st.sI * (st.sD[k] || 0)) / den : null; // V per A
     h.relIR.push(slope === null ? null : round_(-slope * 1000, 2));
     h.restMv.push(st.restN >= 5 ? round_((st.restD[k] || 0) / st.restN * 1000, 1) : null);
-    h.loadMv.push(st.loadN >= 5 ? round_((st.loadD[k] || 0) / st.loadN * 1000, 1) : null);
+    h.loadMv.push(load.n >= 5 ? round_((load.d[k] || 0) / load.n * 1000, 1) : null);
     h.minV.push(round_(st.minV[k], 3));
     var tailSum = 0, tailN = 0;
     for (var t = 0; t < st.tail.length; t++) {
@@ -314,7 +351,7 @@ function summaryOf_(st) {
     start: st.start, end: st.end, rows: st.rows, cells: st.cells,
     minPackV: st.minPackV, maxPackV: st.maxPackV, minPackI: st.minPackI, maxPackI: st.maxPackI,
     minCell: st.minCell, maxCell: st.maxCell, maxSpreadMv: st.maxSpreadMv,
-    restRows: st.restN, loadRows: st.loadN,
+    restRows: st.restN, loadRows: loadTotals_(st).n,
     tempMin: st.tMin === undefined ? null : st.tMin,
     tempMax: st.tMax === undefined ? null : st.tMax,
     tempAvg: st.tN ? round_(st.tSum / st.tN, 1) : null,

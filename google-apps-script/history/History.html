@@ -102,7 +102,10 @@
 // Rough starting points, comparing each cell with the pack median. Tune them
 // as history builds up. For reference, the weak cell 26 in the September 2026
 // ride measured +2.7 mOhm, -377 mV under load and -62 mV at rest, while every
-// other cell stayed within 0.2 mOhm / 16 mV / 4 mV.
+// other cell stayed within 0.2 mOhm / 16 mV / 4 mV. These suit this pack
+// (26 cells, ~230 A peaks); on another bike, watch where healthy cells sit for
+// a few rides and set the limits a margin outside that. Resistance scales
+// with cell size, so a small pack's healthy cells read much higher here.
 const WATCH = { relIR: 0.5, loadMv: -50, restMv: -20 };   // amber
 const BAD   = { relIR: 1.5, loadMv: -150, restMv: -40 };  // red
 const RECENT_RIDES = 5;          // "now" = median over the latest rides
@@ -244,7 +247,7 @@ function trendPerMonth(rides, c) {
 // --- Trend chart ---------------------------------------------------------------
 const METRICS = {
   relIR: { label: 'Resistance vs pack', unit: 'mΩ', kinds: ['ride', 'legacy'], note: 'Extra sag per amp compared with the median cell. A healthy cell sits near 0; a weak cell or bad connection climbs.' },
-  loadMv: { label: 'Under load', unit: 'mV', kinds: ['ride', 'legacy'], note: 'Average offset from the median cell above 30 A. Weak cells drop well below 0.' },
+  loadMv: { label: 'Under load', unit: 'mV', kinds: ['ride', 'legacy'], note: 'Average offset from the median cell during the hardest part of each ride (the top 40% of that ride\'s current). Weak cells drop well below 0.' },
   restMv: { label: 'At rest', unit: 'mV', kinds: ['ride', 'charge', 'legacy'], note: 'Average offset from the median cell near 0 A. A cell sitting persistently low may have lost capacity or be self-discharging.' },
   endMv: { label: 'End of charge', unit: 'mV', kinds: ['charge'], note: 'Where each cell finished a charge relative to the median. Cells that run high or low at the top of charge stand out here.' },
   minV: { label: 'Lowest voltage', unit: 'V', kinds: ['ride', 'legacy'], note: 'The lowest voltage each cell reached in each ride.' },

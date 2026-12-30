@@ -303,7 +303,15 @@ async function connect(quiet) {
     clearInterval(statusTimer);
     statusTimer = setInterval(() => { if (!busy) readStatus(); }, STATUS_POLL_MS);
     await setClock();
-    const s = await readStatus();
+    let s = await readStatus();
+    try {
+      if (s && (parseInt(s.fw, 10) || 0) >= 16 && s.tz !== posixTimezone()) {
+        await syncTimezone(s);
+        s = await readStatus();
+      }
+    } catch (e) {
+      log(`Couldn't set the logger's timezone: ${errText(e)}`, true);
+    }
     // New firmware boots unconfirmed and rolls back unless someone can still
     // reach it. A working paired Bluetooth link counts, so confirm it here.
     if (s && s.ota === 'pending-verify' && ch.commit) {
@@ -390,6 +398,57 @@ function updateButtons() {
 async function setClock() {
   await sendCommand(`time ${Math.floor(Date.now() / 1000)}`);
   log('Logger clock set from this phone.');
+}
+
+// This phone's timezone as a POSIX TZ string, which the logger's C library
+// understands (e.g. "STD-10DST,M10.1.0,M4.1.0/3" for Sydney). Worked out by
+// probing UTC offsets through this year: the two changeovers become "Nth
+// weekday of month" rules (week 5 = the last one). `offsetAt(ms)` gives
+// minutes east of UTC; it defaults to this phone's own timezone.
+function posixTimezone(offsetAt = ms => -new Date(ms).getTimezoneOffset(), year = new Date().getFullYear()) {
+  const posixOffset = mins => { // POSIX counts hours *west* of UTC
+    const w = -mins, a = Math.abs(w);
+    return (w < 0 ? '-' : '') + Math.floor(a / 60) + (a % 60 ? ':' + String(a % 60).padStart(2, '0') : '');
+  };
+  const DAY = 864e5, MIN = 6e4;
+  const start = Date.UTC(year, 0, 1), end = Date.UTC(year + 1, 0, 1);
+  const changes = [];
+  let prev = offsetAt(start);
+  for (let t = start + DAY; t <= end; t += DAY) {
+    const o = offsetAt(t);
+    if (o === prev) continue;
+    let lo = t - DAY, hi = t; // narrow to the minute
+    while (hi - lo > MIN) {
+      const mid = lo + Math.floor((hi - lo) / 2 / MIN) * MIN;
+      if (offsetAt(mid) === prev) lo = mid; else hi = mid;
+    }
+    changes.push({ at: hi, from: prev, to: o });
+    prev = o;
+  }
+  if (changes.length !== 2) return 'STD' + posixOffset(offsetAt(Date.now()));
+  const std = Math.min(changes[0].from, changes[0].to), dst = Math.max(changes[0].from, changes[0].to);
+  const rule = c => {
+    // Wall-clock time just before the change, in the offset in effect then
+    const local = new Date(c.at + c.from * MIN);
+    const m = local.getUTCMonth() + 1, d = local.getUTCDate();
+    const daysInMonth = new Date(Date.UTC(local.getUTCFullYear(), m, 0)).getUTCDate();
+    const week = d + 7 > daysInMonth ? 5 : Math.ceil(d / 7);
+    const mins = local.getUTCHours() * 60 + local.getUTCMinutes();
+    const time = mins === 120 ? '' : '/' + Math.floor(mins / 60) + (mins % 60 ? ':' + String(mins % 60).padStart(2, '0') : '');
+    return `M${m}.${week}.${local.getUTCDay()}${time}`;
+  };
+  const into = changes.find(c => c.to === dst), outOf = changes.find(c => c.to === std);
+  return `STD${posixOffset(std)}DST${dst - std === 60 ? '' : posixOffset(dst)},${rule(into)},${rule(outOf)}`;
+}
+
+// From v16 the logger keeps the phone's timezone, so its timestamps are in
+// local time wherever it's used. Only sent when it differs.
+async function syncTimezone(s) {
+  if (!s || (parseInt(s.fw, 10) || 0) < 16) return;
+  const tz = posixTimezone();
+  if (s.tz === tz) return;
+  await sendCommand(`tz ${tz}`);
+  log(`Logger timezone set from this phone (${tz}).`);
 }
 
 // --- Status ---
@@ -1279,7 +1338,7 @@ async function testUploadUrl() {
 // --- Wire up ---
 $('connectBtn').addEventListener('click', connect);
 $('disconnectBtn').addEventListener('click', disconnect);
-$('setTimeBtn').addEventListener('click', () => setClock().then(() => readStatus()).catch(e => log(`Set clock failed: ${errText(e)}`, true)));
+$('setTimeBtn').addEventListener('click', () => setClock().then(() => readStatus()).then(s => syncTimezone(s)).then(() => readStatus()).catch(e => log(`Set clock failed: ${errText(e)}`, true)));
 $('syncBtn').addEventListener('click', () => syncToDrive(false));
 $('stopBtn').addEventListener('click', stopTask);
 try { $('autoSync').checked = localStorage.getItem(AUTO_SYNC_KEY) !== 'off'; } catch (e) { $('autoSync').checked = true; }
