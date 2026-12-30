@@ -58,9 +58,10 @@ The access point's SSID and addressing (`AP_SSID`, `apIP`, `apSubnet`) are set n
 ### Google Apps Script upload endpoint
 The web page uploads to a Google Apps Script web app, [`google-apps-script/Code.gs`](google-apps-script/Code.gs), which writes into your Drive:
 - one file per ride or charge: `<your folder>/sessions/<yyyy-mm>/<yyyy-mm-dd hh.mm.ss> ride.csv` (or `charge.csv`); data moved over from firmware before v11 goes in `sessions/legacy/`
-- `<your folder>/sessions/sessions-index.json`: a summary of every session (start, end, rows, cell count, lowest/highest cell, biggest cell spread, pack voltage and current range), for the planned history page
+- `<your folder>/sessions/sessions-index.json`: a summary of every session (start, end, rows, cell count, lowest/highest cell, biggest cell spread, pack voltage and current range) plus per-cell [health figures](#cell-health-figures), read by the [history page](#history-page)
+- `<your folder>/sessions/stats/<session>.json`: running totals each session's figures are computed from, so each upload only processes its new rows
 
-Each upload says which session and which byte offset it starts at. The script tracks how much of each session Drive already has, so anything sent twice — say the phone lost the connection after an upload landed but before it could tell the logger — is skipped instead of duplicated, and an upload that would leave a gap is refused (the page then resends from where Drive is). A `GET` returns `UPLOAD_READY v2`, which the page checks before syncing, so an outdated script can't mix session data into the old single `data.csv`. The old single-file upload path is still there for firmware before v11.
+Each upload says which session and which byte offset it starts at. The script tracks how much of each session Drive already has, so anything sent twice — say the phone lost the connection after an upload landed but before it could tell the logger — is skipped instead of duplicated, and an upload that would leave a gap is refused (the page then resends from where Drive is). A `GET` returns `UPLOAD_READY v<n>` (v3 adds the health figures); the page needs v2 or later before syncing, so an outdated script can't mix session data into the old single `data.csv`. The old single-file upload path is still there for firmware before v11. Health figures are only computed for sessions uploaded after the script is updated to v3.
 
 To deploy it the first time:
 1. Create a new project at [script.google.com](https://script.google.com) and paste in the contents of `google-apps-script/Code.gs`.
@@ -68,6 +69,29 @@ To deploy it the first time:
 3. **Deploy > New deployment > Web app**: execute as **Me**, who has access **Anyone** (the page posts to it without signing in). Copy the web app URL (`https://script.google.com/macros/s/…/exec`) into the page's **Drive upload** box.
 
 **To update it after `Code.gs` changes** (keeping the same URL): paste in the new code, then **Deploy > Manage deployments**, edit (pencil) the existing deployment, choose **Version: New version**, and **Deploy**. The page's **Test connection** then reports the script version.
+
+### Cell health figures
+The point of the history is spotting cells that are wearing out. For every row, each cell is compared with the **pack median** (the middle cell): state of charge and temperature move all cells together, so what's left is how a cell differs from its neighbours. Per cell, per session, `Code.gs` works out:
+
+| Figure | Meaning |
+|---|---|
+| **Resistance vs pack** (`relIR`, mΩ) | Extra sag per amp compared with the median cell — the slope of (cell − median) against pack current (needs current to vary by at least 10 A). A weak cell or a bad connection to it climbs clearly above 0 |
+| **Under load** (`loadMv`, mV) | Average offset from the median at ≥ 30 A discharge |
+| **At rest** (`restMv`, mV) | Average offset from the median below 2 A. Persistently low suggests lost capacity or self-discharge |
+| **End of session** (`endMv`, mV) | Average offset over the last 10 rows — for a charge, where each cell finished relative to the others |
+| **Lowest** (`minV`, V) | Lowest voltage the cell reached |
+
+Checked against the September 2026 ride in `CELL_HEALTH.md`: cell 26 came out at +2.74 mΩ, −377 mV under load and −62 mV at rest, while no other cell exceeded 0.16 mΩ, −16 mV or −4 mV — and the next three it ranked (24, 14, 1) are the ones those notes flagged as worth re-checking.
+
+### History page
+A second Apps Script web app, [`google-apps-script/history/`](google-apps-script/history/), shows the history: **cells to watch** (each cell's figures over the latest 5 rides, flagged *Watch* or *Replace soon* against thresholds at the top of `History.html`, plus its resistance trend in mΩ per month), **trend charts per cell** over time for each figure (cells to watch in colour, the rest in grey), and every ride and charge — tap one for its pack voltage/current and cell voltage charts and a per-cell table.
+
+It's a **separate project** so it can be deployed with access **Only myself** (you sign in with Google to open it; nobody else can), while the upload endpoint stays open for the logger page. To set it up:
+1. Create another project at [script.google.com](https://script.google.com). Replace the default `Code.gs` with the contents of `history/History.gs`, and add an HTML file named `History` with the contents of `history/History.html`.
+2. **Project Settings > Script Properties**: `DRIVE_FOLDER_ID` = the same folder ID as the upload script.
+3. **Deploy > New deployment > Web app**: execute as **Me**, who has access **Only myself**. Open the URL (Google asks you to authorise Drive access the first time) and bookmark it or add it to your home screen. It works in any browser — no Bluetooth needed.
+
+The thresholds (`WATCH`, `BAD`) are rough starting points; tune them as your own history builds up.
 
 ## Boot sequence
 1. Start the boot watchdog and decide whether this is a [safe-mode](#boot-watchdog-and-safe-mode) boot.

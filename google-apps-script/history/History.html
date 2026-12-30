@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<base target="_top">
+<meta charset="utf-8">
+<title>ZEVA cell health</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.js"></script>
+<style>
+  :root {
+    --bg: #121212; --card: #1e1e1e; --line: #333; --text: #e0e0e0; --muted: #909090;
+    --accent: #2e8df3; --amps: #efe52c; --ok: #4caf50; --warn: #efa22c; --bad: #e5534b;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    padding: 12px 16px 32px;
+  }
+  main { max-width: 900px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 4px; color: #ccc; }
+  h2 { font-size: 14px; margin: 0 0 10px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .sub { color: var(--muted); font-size: 13px; margin: 0 0 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 12px; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .bad { color: var(--bad); } .warn { color: var(--warn); } .good { color: var(--ok); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 5px 6px; border-top: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; border-top: 0; }
+  th:first-child, td:first-child { text-align: left; }
+  .table-wrap { overflow-x: auto; }
+  .chart { position: relative; height: 260px; }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  .tabs button, .back {
+    font: inherit; font-size: 13px; color: var(--text); background: #2a2a2a; border: 1px solid var(--line);
+    border-radius: 999px; padding: 6px 12px; cursor: pointer;
+  }
+  .tabs button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .session { display: flex; justify-content: space-between; gap: 10px; padding: 9px 0; border-top: 1px solid var(--line); cursor: pointer; }
+  .session:first-child { border-top: 0; }
+  .session .what { font-size: 14px; }
+  .session .detail { color: var(--muted); font-size: 12px; }
+  .pill { font-size: 11px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .pill.ride { color: var(--accent); border-color: var(--accent); }
+  .pill.charge { color: var(--ok); border-color: var(--ok); }
+  .legend { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+  .legend span::before { content: ""; display: inline-block; width: 10px; height: 3px; margin-right: 5px; vertical-align: middle; background: var(--c); }
+  #error { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>ZEVA cell health</h1>
+  <p class="sub" id="summary">Loading…</p>
+  <div class="card bad" id="error"></div>
+
+  <div id="overview">
+    <section class="card">
+      <h2>Cells to watch</h2>
+      <p class="muted" id="watchNote" style="margin:0 0 10px"></p>
+      <div class="table-wrap"><table id="watchTable"></table></div>
+    </section>
+
+    <section class="card">
+      <h2>Trends per cell</h2>
+      <div class="tabs" id="trendTabs"></div>
+      <p class="muted" id="trendNote" style="margin:0 0 8px"></p>
+      <div class="chart"><canvas id="trendChart"></canvas></div>
+      <div class="legend" id="trendLegend"></div>
+    </section>
+
+    <section class="card">
+      <h2>Rides and charges</h2>
+      <div id="sessionList" class="muted">–</div>
+    </section>
+  </div>
+
+  <div id="detail" hidden>
+    <button class="back" id="backBtn">‹ All sessions</button>
+    <section class="card" style="margin-top:10px">
+      <h2 id="detailTitle">Session</h2>
+      <p class="muted" id="detailInfo" style="margin:0 0 10px"></p>
+      <div class="chart"><canvas id="packChart"></canvas></div>
+    </section>
+    <section class="card">
+      <h2>Cell voltages</h2>
+      <p class="muted" style="margin:0 0 8px">Every cell in grey, the cells to watch highlighted.</p>
+      <div class="chart" style="height:320px"><canvas id="cellChart"></canvas></div>
+      <div class="legend" id="cellLegend"></div>
+    </section>
+    <section class="card">
+      <h2>This session, per cell</h2>
+      <div class="table-wrap"><table id="detailTable"></table></div>
+    </section>
+  </div>
+</main>
+
+<script>
+'use strict';
+
+// --- Thresholds for "cells to watch" -----------------------------------------
+// Rough starting points, comparing each cell with the pack median. Tune them
+// as history builds up. For reference, the weak cell 26 in the September 2026
+// ride measured +2.7 mOhm, -377 mV under load and -62 mV at rest, while every
+// other cell stayed within 0.2 mOhm / 16 mV / 4 mV.
+const WATCH = { relIR: 0.5, loadMv: -50, restMv: -20 };   // amber
+const BAD   = { relIR: 1.5, loadMv: -150, restMv: -40 };  // red
+const RECENT_RIDES = 5;          // "now" = median over the latest rides
+const HIGHLIGHT = ['#e5534b', '#efa22c', '#2e8df3', '#b86bff', '#4caf50', '#efe52c'];
+
+const $ = id => document.getElementById(id);
+let index = { sessions: {} };
+let sessions = [];       // sorted oldest first
+let watchCells = [];     // cell numbers (1-based) worth highlighting
+let trendChart = null, packChart = null, cellChart = null;
+let trendMetric = 'relIR';
+
+function call(fn, ...args) {
+  return new Promise((resolve, reject) => {
+    google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[fn](...args);
+  });
+}
+
+function showError(e) {
+  $('error').style.display = 'block';
+  $('error').textContent = (e && e.message) ? e.message : String(e);
+}
+
+const parseTs = ts => new Date(String(ts).replace(' ', 'T'));
+const median = arr => {
+  const s = arr.filter(x => x !== null && x !== undefined && !isNaN(x)).sort((a, b) => a - b);
+  if (!s.length) return null;
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
+const fmtDate = d => d.toLocaleString([], { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+const fmtDay = ms => new Date(ms).toLocaleDateString([], { day: 'numeric', month: 'short' });
+const fmtNum = (x, places) => (x === null || x === undefined || isNaN(x)) ? '–' : x.toFixed(places);
+
+function durationText(s) {
+  if (!s.start || !s.end) return '';
+  const secs = Math.max(0, (parseTs(s.end) - parseTs(s.start)) / 1000);
+  const h = Math.floor(secs / 3600), m = Math.round((secs % 3600) / 60);
+  return h ? `${h} h ${m} min` : `${m} min`;
+}
+
+// --- Load ----------------------------------------------------------------------
+async function load() {
+  try {
+    index = JSON.parse(await call('getIndex'));
+  } catch (e) {
+    showError(e);
+    $('summary').textContent = '';
+    return;
+  }
+  sessions = Object.values(index.sessions || {}).filter(s => s.start)
+    .sort((a, b) => (a.start < b.start ? -1 : 1));
+  const rides = sessions.filter(s => s.kind === 'ride').length;
+  const charges = sessions.filter(s => s.kind === 'charge').length;
+  if (!sessions.length) {
+    $('summary').textContent = 'No rides or charges synced yet. They appear here after the logger page syncs them to Drive.';
+    $('overview').hidden = true;
+    return;
+  }
+  const first = parseTs(sessions[0].start), last = parseTs(sessions[sessions.length - 1].start);
+  $('summary').textContent = `${rides} ride${rides === 1 ? '' : 's'} and ${charges} charge${charges === 1 ? '' : 's'}, ${first.toLocaleDateString()} – ${last.toLocaleDateString()}`;
+  buildWatchList();
+  buildTrendTabs();
+  drawTrend();
+  buildSessionList();
+}
+
+// --- Cells to watch -------------------------------------------------------------
+function buildWatchList() {
+  const rides = sessions.filter(s => s.kind !== 'charge' && s.health);
+  const recent = rides.slice(-RECENT_RIDES);
+  const cellCount = Math.max(0, ...sessions.map(s => s.cells || 0));
+  const rows = [];
+  for (let c = 0; c < cellCount; c++) {
+    const pick = key => median(recent.map(s => s.health[key] ? s.health[key][c] : null));
+    const relIR = pick('relIR'), loadMv = pick('loadMv'), restMv = pick('restMv');
+    const minV = Math.min(...recent.map(s => (s.health.minV && s.health.minV[c] !== null && s.health.minV[c] !== undefined) ? s.health.minV[c] : Infinity));
+    const trend = trendPerMonth(rides, c);
+    const level = levelOf(relIR, loadMv, restMv);
+    rows.push({ cell: c + 1, relIR, loadMv, restMv, minV: isFinite(minV) ? minV : null, trend, level });
+  }
+  // Worst first: by level, then resistance
+  rows.sort((a, b) => (b.level - a.level) || ((b.relIR ?? -1e9) - (a.relIR ?? -1e9)));
+  watchCells = rows.filter(r => r.level > 0).map(r => r.cell);
+  // Always highlight at least the top 3 by resistance, to see where they sit
+  for (const r of rows) {
+    if (watchCells.length >= 3) break;
+    if (!watchCells.includes(r.cell)) watchCells.push(r.cell);
+  }
+  watchCells = watchCells.slice(0, HIGHLIGHT.length);
+
+  const flagged = rows.filter(r => r.level > 0);
+  $('watchNote').textContent = recent.length
+    ? (flagged.length
+      ? `Based on the latest ${recent.length} ride${recent.length === 1 ? '' : 's'}. Each figure compares a cell with the pack median, so a healthy cell sits near zero.`
+      : `No cell stands out across the latest ${recent.length} ride${recent.length === 1 ? '' : 's'}. Top three shown for reference.`)
+    : 'No rides yet — these figures come from rides (current needs to vary).';
+  const shown = flagged.length ? flagged : rows.slice(0, 3);
+  const label = l => l === 2 ? '<span class="bad">Replace soon</span>' : l === 1 ? '<span class="warn">Watch</span>' : '<span class="good">OK</span>';
+  $('watchTable').innerHTML = `<tr><th>Cell</th><th>Status</th><th>Resistance vs pack</th><th>Under load</th><th>At rest</th><th>Lowest</th><th>Trend</th></tr>`
+    + shown.map(r => `<tr><td>Cell ${r.cell}</td><td>${label(r.level)}</td>`
+      + `<td>${fmtNum(r.relIR, 2)} mΩ</td><td>${fmtNum(r.loadMv, 0)} mV</td><td>${fmtNum(r.restMv, 0)} mV</td>`
+      + `<td>${fmtNum(r.minV, 3)} V</td><td>${r.trend === null ? '–' : `${r.trend > 0 ? '+' : ''}${r.trend.toFixed(2)} mΩ/mo`}</td></tr>`).join('');
+}
+
+function levelOf(relIR, loadMv, restMv) {
+  const over = (x, t, below) => x !== null && (below ? x <= t : x >= t);
+  if (over(relIR, BAD.relIR) || over(loadMv, BAD.loadMv, true) || over(restMv, BAD.restMv, true)) return 2;
+  if (over(relIR, WATCH.relIR) || over(loadMv, WATCH.loadMv, true) || over(restMv, WATCH.restMv, true)) return 1;
+  return 0;
+}
+
+// Least-squares slope of a cell's resistance figure over time, in mOhm per
+// month; needs at least 3 rides spanning a week.
+function trendPerMonth(rides, c) {
+  const pts = rides.map(s => [parseTs(s.start).getTime(), s.health.relIR ? s.health.relIR[c] : null]).filter(p => p[1] !== null && p[1] !== undefined);
+  if (pts.length < 3 || pts[pts.length - 1][0] - pts[0][0] < 7 * 864e5) return null;
+  const n = pts.length, mx = pts.reduce((a, p) => a + p[0], 0) / n, my = pts.reduce((a, p) => a + p[1], 0) / n;
+  let num = 0, den = 0;
+  for (const [x, y] of pts) { num += (x - mx) * (y - my); den += (x - mx) * (x - mx); }
+  return den ? num / den * 30 * 864e5 : null;
+}
+
+// --- Trend chart ---------------------------------------------------------------
+const METRICS = {
+  relIR: { label: 'Resistance vs pack', unit: 'mΩ', kinds: ['ride', 'legacy'], note: 'Extra sag per amp compared with the median cell. A healthy cell sits near 0; a weak cell or bad connection climbs.' },
+  loadMv: { label: 'Under load', unit: 'mV', kinds: ['ride', 'legacy'], note: 'Average offset from the median cell above 30 A. Weak cells drop well below 0.' },
+  restMv: { label: 'At rest', unit: 'mV', kinds: ['ride', 'charge', 'legacy'], note: 'Average offset from the median cell near 0 A. A cell sitting persistently low may have lost capacity or be self-discharging.' },
+  endMv: { label: 'End of charge', unit: 'mV', kinds: ['charge'], note: 'Where each cell finished a charge relative to the median. Cells that run high or low at the top of charge stand out here.' },
+  minV: { label: 'Lowest voltage', unit: 'V', kinds: ['ride', 'legacy'], note: 'The lowest voltage each cell reached in each ride.' },
+};
+
+function buildTrendTabs() {
+  $('trendTabs').innerHTML = '';
+  for (const [key, m] of Object.entries(METRICS)) {
+    const b = document.createElement('button');
+    b.textContent = m.label;
+    b.className = key === trendMetric ? 'on' : '';
+    b.addEventListener('click', () => { trendMetric = key; buildTrendTabs(); drawTrend(); });
+    $('trendTabs').appendChild(b);
+  }
+}
+
+function cellColor(cell) {
+  const i = watchCells.indexOf(cell);
+  return i >= 0 ? HIGHLIGHT[i] : 'rgba(150,150,150,0.35)';
+}
+
+function drawTrend() {
+  const m = METRICS[trendMetric];
+  $('trendNote').textContent = m.note;
+  const use = sessions.filter(s => m.kinds.includes(s.kind) && s.health && s.health[trendMetric]);
+  const cellCount = Math.max(0, ...use.map(s => s.cells || 0));
+  const datasets = [];
+  for (let c = 0; c < cellCount; c++) {
+    const cell = c + 1, hi = watchCells.includes(cell);
+    datasets.push({
+      label: `Cell ${cell}`,
+      data: use.map(s => ({ x: parseTs(s.start).getTime(), y: s.health[trendMetric][c] })).filter(p => p.y !== null && p.y !== undefined),
+      borderColor: cellColor(cell), backgroundColor: cellColor(cell),
+      borderWidth: hi ? 2.5 : 1, pointRadius: hi ? 3 : 1.5, order: hi ? 0 : 1, tension: 0,
+    });
+  }
+  if (trendChart) trendChart.destroy();
+  trendChart = new Chart($('trendChart'), {
+    type: 'line',
+    data: { datasets },
+    options: chartOptions(m.unit, v => fmtDay(v), true),
+  });
+  $('trendLegend').innerHTML = watchCells.map(c => `<span style="--c:${cellColor(c)}">Cell ${c}</span>`).join('')
+    + '<span style="--c:rgba(150,150,150,0.6)">Other cells</span>';
+}
+
+function chartOptions(unit, xFormat, linearX) {
+  return {
+    responsive: true, maintainAspectRatio: false, animation: false, parsing: true,
+    interaction: { mode: 'nearest', intersect: false },
+    plugins: {
+      legend: { display: false },
+      tooltip: { callbacks: { title: items => items.length ? xFormat(items[0].parsed.x) : '', label: i => `${i.dataset.label}: ${i.parsed.y} ${unit}` } },
+    },
+    scales: {
+      x: linearX
+        ? { type: 'linear', grid: { color: '#252525' }, ticks: { color: '#909090', maxTicksLimit: 6, callback: v => xFormat(v) } }
+        : { grid: { color: '#252525' }, ticks: { color: '#909090', maxTicksLimit: 6 } },
+      y: { grid: { color: '#252525' }, ticks: { color: '#909090' }, title: { display: true, text: unit, color: '#909090' } },
+    },
+  };
+}
+
+// --- Session list and detail ---------------------------------------------------
+function describe(s) {
+  const kind = s.kind === 'charge' ? 'Charge' : s.kind === 'ride' ? 'Ride' : 'Older data';
+  return `${kind} · ${fmtDate(parseTs(s.start))}`;
+}
+
+function buildSessionList() {
+  const box = $('sessionList');
+  box.textContent = '';
+  for (const s of sessions.slice().reverse()) {
+    const row = document.createElement('div');
+    row.className = 'session';
+    const minCellIdx = s.health && s.health.minV ? s.health.minV.indexOf(Math.min(...s.health.minV.filter(x => x !== null))) : -1;
+    row.innerHTML = `<div><div class="what">${describe(s)}</div>`
+      + `<div class="detail">${durationText(s)} · ${s.rows} rows · up to ${fmtNum(s.maxPackI, 0)} A`
+      + ` · lowest ${fmtNum(s.minCell, 3)} V${minCellIdx >= 0 ? ` (cell ${minCellIdx + 1})` : ''} · spread up to ${s.maxSpreadMv} mV</div></div>`
+      + `<div><span class="pill ${s.kind}">${s.kind === 'legacy' ? 'older' : s.kind}</span></div>`;
+    row.addEventListener('click', () => openSession(s));
+    box.appendChild(row);
+  }
+}
+
+async function openSession(s) {
+  $('overview').hidden = true;
+  $('detail').hidden = false;
+  window.scrollTo(0, 0);
+  $('detailTitle').textContent = describe(s);
+  $('detailInfo').textContent = 'Loading…';
+  $('detailTable').innerHTML = '';
+  let csv;
+  try {
+    csv = await call('getSessionCsv', s.id);
+  } catch (e) {
+    $('detailInfo').textContent = '';
+    showError(e);
+    return;
+  }
+  const rows = csv.split('\n').filter(l => l && !l.startsWith('timestamp')).map(l => l.split(','));
+  // At most ~1500 points per line, so long sessions stay quick on a phone
+  const step = Math.max(1, Math.ceil(rows.length / 1500));
+  const picked = rows.filter((_, i) => i % step === 0);
+  const t = picked.map(r => parseTs(r[0]).getTime());
+  const t0 = t[0] || 0;
+  const mins = ms => ((ms - t0) / 60000);
+  const fmtMin = v => `${v.toFixed(v < 10 ? 1 : 0)} min`;
+  $('detailInfo').textContent = `${durationText(s)} · ${s.rows} rows${step > 1 ? ` (charts show 1 in ${step})` : ''} · pack ${fmtNum(s.minPackV, 1)}–${fmtNum(s.maxPackV, 1)} V · current ${fmtNum(s.minPackI, 0)} to ${fmtNum(s.maxPackI, 0)} A`;
+
+  if (packChart) packChart.destroy();
+  const packOpts = chartOptions('', fmtMin, true);
+  packOpts.scales.y = { position: 'left', grid: { color: '#252525' }, ticks: { color: '#2e8df3' }, title: { display: true, text: 'Pack V', color: '#2e8df3' } };
+  packOpts.scales.y2 = { position: 'right', grid: { drawOnChartArea: false }, ticks: { color: '#efe52c' }, title: { display: true, text: 'Current A', color: '#efe52c' } };
+  packOpts.plugins.tooltip.callbacks.label = i => `${i.dataset.label}: ${i.parsed.y}`;
+  packChart = new Chart($('packChart'), {
+    type: 'line',
+    data: { datasets: [
+      { label: 'Pack V', yAxisID: 'y', data: picked.map((r, i) => ({ x: mins(t[i]), y: +r[1] })), borderColor: '#2e8df3', borderWidth: 1.5, pointRadius: 0 },
+      { label: 'Current A', yAxisID: 'y2', data: picked.map((r, i) => ({ x: mins(t[i]), y: +r[2] })), borderColor: '#efe52c', borderWidth: 1.2, pointRadius: 0 },
+    ] },
+    options: packOpts,
+  });
+
+  const cellCount = s.cells || 0;
+  const cellSets = [];
+  for (let c = 0; c < cellCount; c++) {
+    const cell = c + 1, hi = watchCells.includes(cell);
+    cellSets.push({
+      label: `Cell ${cell}`,
+      data: picked.map((r, i) => ({ x: mins(t[i]), y: r[3 + c] === undefined ? null : +r[3 + c] })),
+      borderColor: cellColor(cell), borderWidth: hi ? 2 : 0.8, pointRadius: 0, order: hi ? 0 : 1,
+    });
+  }
+  if (cellChart) cellChart.destroy();
+  const cellOpts = chartOptions('V', fmtMin, true);
+  cellOpts.plugins.tooltip.mode = 'nearest';
+  cellOpts.plugins.tooltip.intersect = true;
+  cellChart = new Chart($('cellChart'), { type: 'line', data: { datasets: cellSets }, options: cellOpts });
+  $('cellLegend').innerHTML = watchCells.map(c => `<span style="--c:${cellColor(c)}">Cell ${c}</span>`).join('');
+
+  const h = s.health || {};
+  const v = (key, c, places) => fmtNum(h[key] ? h[key][c] : null, places);
+  const order = Array.from({ length: cellCount }, (_, c) => c)
+    .sort((a, b) => ((h.relIR && h.relIR[b]) ?? -1e9) - ((h.relIR && h.relIR[a]) ?? -1e9));
+  $('detailTable').innerHTML = `<tr><th>Cell</th><th>Resistance vs pack</th><th>Under load</th><th>At rest</th><th>${s.kind === 'charge' ? 'End of charge' : 'Last rows'}</th><th>Lowest</th></tr>`
+    + order.map(c => `<tr><td>Cell ${c + 1}</td><td>${v('relIR', c, 2)} mΩ</td><td>${v('loadMv', c, 0)} mV</td><td>${v('restMv', c, 0)} mV</td><td>${v('endMv', c, 0)} mV</td><td>${v('minV', c, 3)} V</td></tr>`).join('');
+}
+
+$('backBtn').addEventListener('click', () => {
+  $('detail').hidden = true;
+  $('overview').hidden = false;
+});
+
+load();
+</script>
+</body>
+</html>
