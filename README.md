@@ -100,6 +100,11 @@ To run it: in the **CAN Logger** project (with the current `Code.gs` pasted in a
 
 Timestamps in rows logged before firmware v5 are an hour off for most of the year (see [Boot sequence](#boot-sequence)); that doesn't affect the health figures.
 
+### Demo data (for trying out the history page)
+`createDemoData()` in `Code.gs` (run from the CAN Logger project's editor) writes 16 weeks of **made-up** rides and charges (Sep–Dec 2026: two rides and a charge a week) through the same health-figure code a real sync uses. There's a story to find in it: cell 26 is weak and slowly worsening, cell 24 starts healthy and drifts into *Watch*, cell 7 slowly sits lower at rest, and in charges cell 26 finishes high. The history page labels these sessions "demo" and notes them in its summary line.
+
+`removeDemoData()` deletes them all again (to Drive's Bin). It only removes sessions that are both flagged demo and have a demo ID (an 8-character suffix starting `de30`; real and imported sessions always have 4), so real data can't be touched. Running `createDemoData()` twice replaces the demo sessions rather than doubling them.
+
 ## Boot sequence
 1. Start the boot watchdog and decide whether this is a [safe-mode](#boot-watchdog-and-safe-mode) boot.
 2. Mount flash (skipped in safe mode). Nothing else touches storage during boot.

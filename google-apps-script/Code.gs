@@ -255,7 +255,7 @@ function healthOf_(st) {
 
 function summaryOf_(st) {
   return {
-    id: st.id, kind: st.kind, name: st.name, fileId: st.fileId,
+    id: st.id, kind: st.kind, name: st.name, fileId: st.fileId, demo: !!st.demo,
     start: st.start, end: st.end, rows: st.rows, cells: st.cells,
     minPackV: st.minPackV, maxPackV: st.maxPackV, minPackI: st.minPackI, maxPackI: st.maxPackI,
     minCell: st.minCell, maxCell: st.maxCell, maxSpreadMv: st.maxSpreadMv,
@@ -458,6 +458,140 @@ function saveImportState_(root, state) {
   var json = JSON.stringify(state);
   if (it.hasNext()) it.next().setContent(json);
   else root.createFile(IMPORT_STATE_NAME, json, 'application/json');
+}
+
+// --- Demo data, for trying out the history page --------------------------------
+//
+// createDemoData() (run from the editor) writes about four months of MADE-UP
+// rides and charges into sessions/, through the same health-figure code a
+// real sync uses, so the history page has something to show. A story to
+// spot in it: cell 26 is weak and slowly worsening; cell 24 starts healthy
+// and drifts into "Watch"; cell 7 slowly sits lower at rest (capacity loss /
+// self-discharge); in charges, cell 26 runs high at the end.
+//
+// removeDemoData() deletes all of it again. Demo sessions are recognised two
+// ways — flagged demo in the index, AND an 8-character ID suffix starting
+// "de30" (real and imported sessions always have 4) — and only sessions
+// matching both are removed, so real data can't be touched.
+
+var DEMO_SUFFIX = /-de30[0-9a-f]{4}$/;
+
+function createDemoData() {
+  var root = sessionsRoot_();
+  var DAY = 864e5, made = 0;
+  var start = Date.UTC(2026, 8, 7);              // 7 Sep 2026
+  var weeks = 16;
+  var rnd = seededRandom_(26);
+  // Per-cell baseline resistance (absolute, mOhm) and rest offset (V)
+  var baseR = [], baseOff = [];
+  for (var c = 0; c < 26; c++) { baseR.push(1.0 + rnd() * 0.08); baseOff.push((rnd() - 0.5) * 0.004); }
+
+  for (var w = 0; w < weeks; w++) {
+    var k = w / (weeks - 1);                     // 0..1 through the four months
+    var R = baseR.slice(), off = baseOff.slice();
+    R[25] = 2.5 + 1.1 * k;   off[25] = -0.055 - 0.035 * k;   // cell 26: weak, worsening
+    R[23] = 1.0 + 0.75 * k;                                   // cell 24: drifts into Watch
+    off[6] = -0.03 * k;                                       // cell 7: sits lower at rest
+    var days = [1, 4];                                        // rides on Tue and Fri
+    for (var r = 0; r < days.length; r++) {
+      var t0 = start + (w * 7 + days[r]) * DAY + (7.5 + rnd()) * 3600000;
+      writeDemoSession_(root, t0, 'ride', made++, demoRide_(t0, R, off, rnd));
+    }
+    var c0 = start + (w * 7 + 5) * DAY + 19 * 3600000;       // a charge on Saturday evening
+    writeDemoSession_(root, c0, 'charge', made++, demoCharge_(c0, R, off, rnd));
+  }
+  console.log('Demo data created: ' + made + ' sessions (' + weeks + ' weeks). Run removeDemoData() to delete them.');
+}
+
+function removeDemoData() {
+  var root = sessionsRoot_();
+  var it = root.getFilesByName(INDEX_NAME);
+  if (!it.hasNext()) { console.log('No index: nothing to remove.'); return; }
+  var indexFile = it.next();
+  var index = JSON.parse(indexFile.getBlob().getDataAsString());
+  var statsFolder = getOrCreateFolder_(root, STATS_FOLDER);
+  var removed = 0;
+  Object.keys(index.sessions || {}).forEach(function (id) {
+    var s = index.sessions[id];
+    if (!s.demo || !DEMO_SUFFIX.test(id)) return;   // both, or it isn't demo data
+    try { DriveApp.getFileById(s.fileId).setTrashed(true); } catch (err) { /* already gone */ }
+    var st = statsFolder.getFilesByName(id + '.json');
+    if (st.hasNext()) st.next().setTrashed(true);
+    delete index.sessions[id];
+    removed++;
+  });
+  indexFile.setContent(JSON.stringify(index));
+  console.log('Removed ' + removed + ' demo sessions (moved to Drive\'s Bin). Real and imported sessions are untouched.');
+}
+
+function writeDemoSession_(root, t0, kind, n, text) {
+  var id = demoStamp_(t0, true) + '-' + kind + '-de30' + ('000' + n.toString(16)).slice(-4);
+  var match = SESSION_ID_PATTERN.exec(id);
+  var folder = getOrCreateFolder_(root, sessionMonthFolder_(match));
+  var name = sessionFileName_(match);
+  var old = folder.getFilesByName(name);
+  if (old.hasNext()) old.next().setTrashed(true);   // re-running replaces, never duplicates
+  var file = folder.createFile(name, csvHeader_(26) + text, 'text/csv');
+  var st = newStats_(id, kind);
+  st.demo = true;
+  foldRows_(st, text);
+  saveStatsAndIndex_(root, st, file);
+}
+
+// A 15-20 minute ride: bursts to ~200 A, cruising, stops and a little regen,
+// one row every 0.5 s while the cells sag with current and drift down with charge used.
+function demoRide_(t0, R, off, rnd) {
+  var rows = [], I = 0, soc = 0.9 - rnd() * 0.1, n = 1800 + Math.floor(rnd() * 600);
+  for (var i = 0; i < n; i++) {
+    var phase = (i % 400) / 400;
+    var target = phase < 0.08 ? 180 + rnd() * 40 : phase < 0.7 ? 40 + rnd() * 50 : phase < 0.8 ? -15 : 0;
+    I += (target - I) * 0.15 + (rnd() - 0.5) * 6;
+    soc -= Math.max(I, 0) / 3600 / 2 / 100;                 // ~100 Ah pack, 0.5 s steps
+    rows.push(demoRow_(t0 + i * 500, I, soc, R, off, rnd));
+  }
+  return rows.join('');
+}
+
+// A 3-hour charge at -15 A tapering at the top, one row every 30 s
+function demoCharge_(t0, R, off, rnd) {
+  var rows = [], soc = 0.5 + rnd() * 0.1;
+  for (var i = 0; i < 360; i++) {
+    var I = soc > 0.92 ? -15 * Math.max(0.1, (1 - soc) / 0.08) : -15;
+    soc = Math.min(1, soc - I * 30 / 3600 / 100);
+    var row = demoRow_(t0 + i * 30000, I, soc, R, off, rnd, soc > 0.9 ? 0.16 * (soc - 0.9) / 0.1 : 0);
+    rows.push(row);
+  }
+  return rows.join('');
+}
+
+// One CSV row. Open-circuit voltage from state of charge, minus each cell's
+// I*R sag, plus its offset; cell 26's offset grows as charge runs low (weak
+// capacity), and `topBoost` lifts it near the top of a charge.
+function demoRow_(ms, I, soc, R, off, rnd, topBoost) {
+  var ocv = 3.4 + 0.75 * soc + 0.05 * Math.pow(soc, 4);
+  var cells = [], sum = 0;
+  for (var c = 0; c < 26; c++) {
+    var v = ocv + off[c] - R[c] / 1000 * I + (rnd() - 0.5) * 0.002;
+    if (c === 25) v -= 0.04 * (1 - soc) - (topBoost || 0);
+    v = Math.round(v * 1000) / 1000;
+    cells.push(v.toFixed(3));
+    sum += v;
+  }
+  return demoStamp_(ms, false) + ',' + sum.toFixed(1) + ',' + I.toFixed(1) + ',' + cells.join(',') + '\n';
+}
+
+// UTC fields, so stamps come out the same whatever the script's time zone:
+// "2026-09-08 08:12:00.500" (or "20260908-081200" for an ID)
+function demoStamp_(ms, forId) {
+  var d = new Date(ms), p = function (x, n) { return ('000' + x).slice(-(n || 2)); };
+  var date = d.getUTCFullYear() + (forId ? '' : '-') + p(d.getUTCMonth() + 1) + (forId ? '' : '-') + p(d.getUTCDate());
+  var time = p(d.getUTCHours()) + (forId ? '' : ':') + p(d.getUTCMinutes()) + (forId ? '' : ':') + p(d.getUTCSeconds());
+  return forId ? date + '-' + time : date + ' ' + time + '.' + p(d.getUTCMilliseconds(), 3);
+}
+
+function seededRandom_(seed) {
+  var s = seed;
+  return function () { s = (s * 1103515245 + 12345) % 2147483648; return s / 2147483648; };
 }
 
 // --- Legacy single-file uploads (firmware before v11) ------------------------

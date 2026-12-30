@@ -139,8 +139,8 @@ const fmtNum = (x, places) => (x === null || x === undefined || isNaN(x)) ? '–
 
 function durationText(s) {
   if (!s.start || !s.end) return '';
-  const secs = Math.max(0, (parseTs(s.end) - parseTs(s.start)) / 1000);
-  const h = Math.floor(secs / 3600), m = Math.round((secs % 3600) / 60);
+  const mins = Math.round(Math.max(0, (parseTs(s.end) - parseTs(s.start)) / 60000));
+  const h = Math.floor(mins / 60), m = mins % 60;
   return h ? `${h} h ${m} min` : `${m} min`;
 }
 
@@ -164,6 +164,10 @@ async function load() {
   }
   const first = parseTs(sessions[0].start), last = parseTs(sessions[sessions.length - 1].start);
   $('summary').textContent = `${rides} ride${rides === 1 ? '' : 's'} and ${charges} charge${charges === 1 ? '' : 's'}, ${first.toLocaleDateString()} – ${last.toLocaleDateString()}`;
+  const demo = sessions.filter(s => s.demo).length;
+  if (demo) {
+    $('summary').textContent += ` — includes ${demo} made-up demo session${demo === 1 ? '' : 's'} (remove them with removeDemoData() in the CAN Logger script).`;
+  }
   buildWatchList();
   buildTrendTabs();
   drawTrend();
@@ -331,9 +335,10 @@ function buildSessionList() {
     row.className = 'session';
     const minCellIdx = s.health && s.health.minV ? s.health.minV.indexOf(Math.min(...s.health.minV.filter(x => x !== null))) : -1;
     row.innerHTML = `<div><div class="what">${describe(s)}</div>`
-      + `<div class="detail">${durationText(s)} · ${s.rows} rows · up to ${fmtNum(s.maxPackI, 0)} A`
+      + `<div class="detail">${durationText(s)} · ${s.rows} rows · `
+      + (s.kind === 'charge' ? `charging at up to ${fmtNum(-s.minPackI, 0)} A` : `up to ${fmtNum(s.maxPackI, 0)} A`)
       + ` · lowest ${fmtNum(s.minCell, 3)} V${minCellIdx >= 0 ? ` (cell ${minCellIdx + 1})` : ''} · spread up to ${s.maxSpreadMv} mV</div></div>`
-      + `<div><span class="pill ${s.kind}">${s.kind === 'legacy' ? 'older' : s.kind}</span></div>`;
+      + `<div><span class="pill ${s.kind}">${s.kind === 'legacy' ? 'older' : s.kind}</span>${s.demo ? ' <span class="pill">demo</span>' : ''}</div>`;
     row.addEventListener('click', () => openSession(s));
     box.appendChild(row);
   }
