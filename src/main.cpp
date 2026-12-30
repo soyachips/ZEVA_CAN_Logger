@@ -21,12 +21,11 @@
 #include <driver/rtc_io.h>
 
 #include "secrets.h"
-#include "chartjs_gz.h"
 
 // --- FIRMWARE VERSION ---
 // Bump on every OTA so the dashboard shows which image is actually running.
 // The build timestamp distinguishes rebuilds even if the version isn't bumped.
-static const char *FW_VERSION = "13";
+static const char *FW_VERSION = "14";
 static const char *FW_BUILD = __DATE__ " " __TIME__;
 
 // --- NETWORK CREDENTIAL MANAGEMENT ---
@@ -43,268 +42,6 @@ const char* ntpServer = "pool.ntp.org";
 // expands with *US* DST dates — so timestamps were an hour off most of the year.)
 static const char *TIMEZONE = "AEST-10AEDT,M10.1.0,M4.1.0/3";
 
-
-const char index_html[] PROGMEM = R"rawliteral(
-<!DOCTYPE html>
-<html>
-<head>
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>ZEVA BMS Cell Monitor</title>
-    <!-- Served by the logger itself: the access point has no internet -->
-    <script src="/chart.js"></script>
-    <style>
-        body { font-family: Arial, sans-serif; background: #121212; color: #e0e0e0; padding: 10px; margin: 0; text-align: center; }
-        h1 { color: #cccccc; font-size: 22px; margin: 10px 0 5px 0; }
-        .summary-container { display: flex; justify-content: center; gap: 15px; margin-bottom: 10px; }
-        .card { background: #1e1e1e; padding: 10px; border-radius: 8px; width: 130px; border: 1px solid #333; }
-        .reading { font-size: 18px; font-weight: bold; }
-        .v-text { color: #2e8df3; }
-        .i-text { color: #efe52c; }
-        .chart-box { max-width: 750px; margin: 10px auto; background: #1e1e1e; padding: 10px; border-radius: 10px; border: 1px solid #333; }
-        .chart-title { font-size: 15px; margin-bottom: 8px; color: #909090; font-weight: bold; text-align: left; }
-        .cell-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(75px, 1fr)); gap: 6px; max-width: 750px; margin: 15px auto; padding: 5px; }
-        .cell-badge { background: #1e1e1e; border: 1px solid #333; border-radius: 4px; padding: 4px; font-size: 11px; text-align: center; font-weight: bold; }
-        .color-dot { display: inline-block; width: 8px; height: 8px; border-radius: 5px; margin-right: 4px; }
-        .cell-v { color: #ffffff; display: block; font-size: 13px; margin-top: 2px; }
-        .btn { display: inline-block; background: #333; color: #fff; padding: 8px 16px; text-decoration: none; border-radius: 5px; margin-top: 10px; font-size: 13px; }
-        .btn:hover { background: #444; }
-        .fw-status { font-size: 12px; color: #909090; margin-bottom: 10px; }
-        .fw-pending { color: #efa22c; }
-        .fw-valid { color: #4caf50; }
-    </style>
-</head>
-<body>
-    <h1>ZEVA BMS Dashboard</h1>
-    <div class="fw-status" id="fwStatus">Firmware: loading...</div>
-
-    <div class="summary-container">
-        <div class="card"><div>Pack Voltage</div><div class="reading v-text"><span id="packV">0.0</span>V</div></div>
-        <div class="card"><div>Pack Current</div><div class="reading i-text"><span id="packI">0.0</span>A</div></div>
-    </div>
-
-    <!-- CHART 1: Overall Vehicle Load Profile (Dual Axis) -->
-    <div class="chart-box">
-        <div class="chart-title">Pack Dynamics (Voltage & Current)</div>
-        <div style="position: relative; height: 220px; width: 100%;">
-            <canvas id="packLoadChart"></canvas>
-        </div>
-    </div>
-
-    <!-- CHART 2: Per-Cell Voltage Matrix Layer -->
-    <div class="chart-box">
-        <div class="chart-title" id="dynamic-title">Cell Voltages</div>
-        <div style="position: relative; height: 380px; width: 100%;">
-            <canvas id="cellTrendChart"></canvas>
-        </div>
-    </div>
-
-    <div class="cell-grid" id="liveCellGrid"></div>
-
-    <a href="/update" class="btn">Go to Firmware Update</a>
-    <a href="#" class="btn" id="rebootBtn">Reboot Logger</a>
-
-    <script>
-        function refreshFwStatus() {
-            fetch('/status').then(res => res.json()).then(s => {
-                const el = document.getElementById('fwStatus');
-                const stateClass = s.otaState === 'valid' ? 'fw-valid'
-                    : (s.otaState === 'pending-verify' ? 'fw-pending' : '');
-                el.innerHTML = `Firmware v${s.version} (built ${s.build}) &middot; ${s.partition} &middot; `
-                    + `<span class="${stateClass}">${s.otaState}</span> &middot; up ${s.uptimeS}s`
-                    + `<br>Heap ${Math.round(s.heap / 1024)} KB free (lowest ${Math.round(s.minHeap / 1024)} KB) &middot; BLE ${s.ble}`;
-            }).catch(() => {});
-        }
-        refreshFwStatus();
-        setInterval(refreshFwStatus, 5000);
-
-        // Two taps to reboot, so a stray tap doesn't restart the logger
-        let rebootArmed = false;
-        document.getElementById('rebootBtn').addEventListener('click', e => {
-            e.preventDefault();
-            const btn = e.target;
-            if (!rebootArmed) {
-                rebootArmed = true;
-                btn.innerText = 'Tap again to reboot';
-                setTimeout(() => { rebootArmed = false; btn.innerText = 'Reboot Logger'; }, 4000);
-                return;
-            }
-            btn.innerText = 'Rebooting...';
-            fetch('/reboot', { method: 'POST' }).catch(() => {});
-        });
-
-        let cellChart = null;
-        let packLoadChart = null;
-        let isInitialized = false;
-
-        // Initialize the separate Top Pack Chart instantly
-        const ctxLoad = document.getElementById('packLoadChart').getContext('2d');
-        packLoadChart = new Chart(ctxLoad, {
-            type: 'line',
-            data: {
-                labels: [],
-                datasets: [
-                    {
-                        label: 'Pack Volts',
-                        data: [],
-                        borderColor: '#2e8df3',
-                        borderWidth: 2,
-                        pointRadius: 0,
-                        yAxisID: 'yVolts'
-                    },
-                    {
-                        label: 'Pack Amps',
-                        data: [],
-                        borderColor: '#efe52c',
-                        borderWidth: 2,
-                        pointRadius: 0,
-                        yAxisID: 'yAmps'
-                    }
-                ]
-            },
-            options: {
-                responsive: true,
-                maintainAspectRatio: false,
-                scales: {
-                    x: { grid: { color: '#252525' }, ticks: { color: '#aaa', font: { size: 10 }, maxTicksLimit: 6 } },
-                    yVolts: { type: 'linear', display: true, position: 'left', grid: { color: '#252525' }, ticks: { color: '#909090', font: { size: 10 } } },
-                    yAmps: { type: 'linear', display: true, position: 'right', grid: { drawOnChartArea: false }, ticks: { color: '#909090', font: { size: 10 } } }
-                },
-                plugins: { legend: { display: false } }
-            }
-        });
-
-        function initializeCellDashboard(cellCount) {
-            const cellDatasets = [];
-            const gridContainer = document.getElementById('liveCellGrid');
-            gridContainer.innerHTML = ''; 
-            
-            document.getElementById('dynamic-title').innerText = `Cell Voltages (${cellCount} Cells Detected)`;
-
-            const tableau20 = [
-                '#1f77b4', '#aec7e8', '#ff7f0e', '#ffbb78', '#2ca02c', 
-                '#98df8a', '#d62728', '#ff9896', '#9467bd', '#c5b0d5', 
-                '#8c564b', '#c49c94', '#e377c2', '#f7b6d2', '#7f7f7f', 
-                '#c7c7c7', '#bcbd22', '#dbdb8d', '#17becf', '#9edae5'
-            ];
-
-            for (let i = 0; i < cellCount; i++) {
-                let colorString = tableau20[i % 20];
-                cellDatasets.push({
-                    label: `Cell ${i+1}`,
-                    data: [],
-                    borderColor: colorString,
-                    borderWidth: 1.2,
-                    pointRadius: 0,
-                    tension: 0.1,
-                    fill: false
-                });
-
-                gridContainer.innerHTML += `
-                    <div class="cell-badge">
-                        <span class="color-dot" style="background-color: ${colorString}"></span>C${i+1}
-                        <span class="cell-v" id="grid-v-${i}">0.00V</span>
-                    </div>`;
-            }
-
-            const ctxCell = document.getElementById('cellTrendChart').getContext('2d');
-            cellChart = new Chart(ctxCell, {
-                type: 'line',
-                data: { labels: [], datasets: cellDatasets },
-                options: {
-                    responsive: true,
-                    maintainAspectRatio: false,
-                    scales: {
-                        x: { grid: { color: '#252525' }, ticks: { color: '#aaa', font: { size: 10 }, maxTicksLimit: 6 } },
-                        y: { 
-                            grid: { color: '#252525' }, 
-                            ticks: { color: '#aaa', font: { size: 10 } }, 
-                            title: { display: true, text: 'Voltage (V)', color: '#aaa' },
-                            min: 2.5,
-                            max: 4.5
-                        }
-                    },
-                    plugins: { legend: { display: false } }
-                }
-            });
-            isInitialized = true;
-        }
-
-        setInterval(function() {
-            fetch('/data').then(res => res.json()).then(data => {
-                let liveV = data.voltage / 10;
-                let liveI = data.current / 1000;
-                
-                document.getElementById('packV').innerText = liveV.toFixed(1);
-                document.getElementById('packI').innerText = liveI.toFixed(1);
-
-                const timeNow = new Date().toLocaleTimeString([], { hour12: false });
-
-                // 1. Update the overall Pack Load profile trend graph
-                packLoadChart.data.labels.push(timeNow);
-                packLoadChart.data.datasets[0].data.push(liveV);
-                packLoadChart.data.datasets[1].data.push(liveI);
-
-                if (packLoadChart.data.labels.length > 300) {
-                    packLoadChart.data.labels.shift();
-                    packLoadChart.data.datasets[0].data.shift();
-                    packLoadChart.data.datasets[1].data.shift();
-                }
-                packLoadChart.update('none');
-
-                // 2. Update the isolated cell matrix trend graph
-                if (data.cells && data.cells.length > 0) {
-                    if (!isInitialized) {
-                        initializeCellDashboard(data.cells.length);
-                    }
-
-                    cellChart.data.labels.push(timeNow);
-
-                    data.cells.forEach((mvValue, i) => {
-                        if (cellChart.data.datasets[i]) {
-                            let actualVolts = mvValue / 1000;
-                            cellChart.data.datasets[i].data.push(actualVolts);
-                            document.getElementById(`grid-v-${i}`).innerText = actualVolts.toFixed(2) + 'V';
-                        }
-                    });
-
-                    if (cellChart.data.labels.length > 300) {
-                        cellChart.data.labels.shift();
-                        cellChart.data.datasets.forEach(dataset => dataset.data.shift());
-                    }
-                    cellChart.update('none');
-                }
-            });
-        }, 1000);
-    </script>
-</body>
-</html>
-)rawliteral";
-
-
-// --- ACCESS POINT (dashboard / OTA) ---
-// The logger hosts its own WiFi network; clients get 10.1.1.x by DHCP.
-static const char *AP_SSID = "ZEVA CAN";
-static const char *AP_PASSWORD = SECRET_AP_PASSWORD;
-IPAddress apIP(10, 1, 1, 1);
-IPAddress apSubnet(255, 255, 255, 0);
-
-// Global definition of your web server
-WebServer server(80);
-
-// Brings up (or restores) the access point. Safe to call when it's already
-// running. The idle sync switches the radio to station mode to reach home
-// WiFi, which drops the AP, so the sync calls this again when it's done.
-static void startAccessPoint() {
-	if (WiFi.getMode() == WIFI_AP) return;
-	WiFi.disconnect(true);
-	WiFi.mode(WIFI_AP);
-	WiFi.softAPConfig(apIP, apIP, apSubnet);
-	if (WiFi.softAP(AP_SSID, AP_PASSWORD)) {
-		Serial.printf("Access point \"%s\" up at %s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
-	} else {
-		Serial.println("Failed to start access point.");
-	}
-}
 
 static const gpio_num_t CAN_TX_PIN = GPIO_NUM_12;
 static const gpio_num_t CAN_RX_PIN = GPIO_NUM_14;
@@ -655,6 +392,114 @@ static bool resetWasFailure(esp_reset_reason_t reason) {
 }
 
 // Call first thing in setup()
+// --- Automatic revert to the previous firmware ---
+// The OTA rollback net only covers an image until it's confirmed; v11 failed
+// after that. So a newly installed build is "on probation" until it has
+// completed PROBATION_CLEAN_BOOTS clean startups (each reaching
+// BOOT_COMPLETE_MS). If a build on probation hits the safe-mode threshold of
+// failed startups, the logger switches back to the previous image — still in
+// the other OTA slot — and restarts into it, instead of stopping in safe mode.
+// ESP-IDF validates that image before switching; if it can't (no valid
+// previous image), safe mode is the fallback as before. Kept in NVS ("fw").
+static const uint32_t PROBATION_CLEAN_BOOTS = 5;
+static String revertedFrom; // loaded at startup, for Status
+
+static bool firmwareOnProbation() {
+	Preferences prefs;
+	if (!prefs.begin("fw", true)) return true; // never recorded: treat as new
+	bool same = prefs.getString("build", "") == String(FW_BUILD);
+	uint32_t ok = prefs.getUInt("okBoots", 0);
+	prefs.end();
+	return !same || ok < PROBATION_CLEAN_BOOTS;
+}
+
+// "good_<slot>" marks an OTA slot whose firmware completed its probation
+// under this logic. Only such a slot is ever reverted to: an image from
+// before v14 (say the v11 that hung, still sitting in the other slot after a
+// serial recovery) is never a revert target. The mark is cleared as soon as
+// an update starts overwriting that slot.
+static String goodKeyFor(const esp_partition_t *p) {
+	return String("good_") + (p ? p->label : "?");
+}
+
+// Called once per clean startup (from bootGuardLoop)
+static void noteCleanBoot() {
+	Preferences prefs;
+	if (!prefs.begin("fw", false)) return;
+	if (prefs.getString("build", "") != String(FW_BUILD)) {
+		prefs.putString("build", FW_BUILD);
+		prefs.putUInt("okBoots", 0);
+	}
+	uint32_t ok = prefs.getUInt("okBoots", 0);
+	if (ok < PROBATION_CLEAN_BOOTS) {
+		prefs.putUInt("okBoots", ++ok);
+		if (ok == PROBATION_CLEAN_BOOTS) {
+			prefs.putString(goodKeyFor(esp_ota_get_running_partition()).c_str(), FW_BUILD);
+			DebugLog.printf("[Boot] v%s has started cleanly %u times: known good, a safe target to revert to.\n",
+				FW_VERSION, (unsigned)ok);
+		}
+	}
+	prefs.end();
+}
+
+// Call when an update starts writing the other slot
+static void forgetGoodOtherSlot() {
+	Preferences prefs;
+	if (!prefs.begin("fw", false)) return;
+	prefs.remove(goodKeyFor(esp_ota_get_next_update_partition(nullptr)).c_str());
+	prefs.end();
+}
+
+// Version this logger reverted away from, if any (shown on the phone page
+// until the next firmware install)
+static String revertedFromVersion() {
+	Preferences prefs;
+	if (!prefs.begin("fw", true)) return String();
+	String v = prefs.getString("revertedFrom", "");
+	prefs.end();
+	return v;
+}
+
+static void clearRevertedFrom() {
+	Preferences prefs;
+	if (!prefs.begin("fw", false)) return;
+	prefs.remove("revertedFrom");
+	prefs.end();
+}
+
+// Doesn't return if it switches; returns false if there's nothing valid to
+// go back to.
+static bool revertToPreviousFirmware() {
+	const esp_partition_t *running = esp_ota_get_running_partition();
+	const esp_partition_t *other = esp_ota_get_next_update_partition(nullptr);
+	if (!other || other == running) return false;
+	{
+		Preferences prefs;
+		bool known = prefs.begin("fw", true) && prefs.getString(goodKeyFor(other).c_str(), "").length() > 0;
+		prefs.end();
+		if (!known) {
+			Serial.println("[Boot] No known-good previous firmware to revert to; staying in safe mode.");
+			return false;
+		}
+	}
+	esp_ota_img_states_t state;
+	if (esp_ota_get_state_partition(other, &state) == ESP_OK
+		&& (state == ESP_OTA_IMG_INVALID || state == ESP_OTA_IMG_ABORTED)) {
+		return false; // that one already failed
+	}
+	if (esp_ota_set_boot_partition(other) != ESP_OK) return false; // validates the image
+	Preferences prefs;
+	if (prefs.begin("fw", false)) {
+		prefs.putString("revertedFrom", FW_VERSION);
+		prefs.end();
+	}
+	Serial.printf("[Boot] v%s keeps failing to start: reverting to the previous firmware in %s.\n", FW_VERSION, other->label);
+	Serial.flush();
+	delay(100);
+	esp_restart();
+	return true;
+}
+
 static void bootGuardBegin() {
 	esp_reset_reason_t reason = esp_reset_reason();
 	if (bootFailMagic != BOOT_FAIL_MAGIC) { // first boot after power-on: RTC memory is random
@@ -662,6 +507,11 @@ static void bootGuardBegin() {
 		bootFailCount = 0;
 	}
 	bootFailCount = resetWasFailure(reason) ? bootFailCount + 1 : 0;
+	if (bootFailCount >= SAFE_MODE_AFTER_FAILED_BOOTS && firmwareOnProbation()) {
+		// Restarts into the previous image if it can (a software restart, so
+		// that image starts with a fresh count); otherwise on to safe mode
+		revertToPreviousFirmware();
+	}
 	safeMode = bootFailCount >= SAFE_MODE_AFTER_FAILED_BOOTS;
 
 	esp_task_wdt_init(TASK_WDT_TIMEOUT_S, true); // reconfigures the already-running watchdog to reset on timeout
@@ -686,7 +536,93 @@ static void bootGuardLoop() {
 	if (!bootMarkedComplete && millis() >= BOOT_COMPLETE_MS) {
 		bootMarkedComplete = true;
 		bootFailCount = 0;
+		if (!safeMode) noteCleanBoot(); // counts towards this build's probation
 	}
+}
+
+// --- RESCUE WIFI (safe mode, or on request) ---
+// From v14 the logger is Bluetooth-only in normal use: no access point, web
+// server or dashboard. WiFi comes up as a rescue route only — automatically
+// in safe mode, or when the phone page asks for it (Commit "rescue wifi") —
+// so a firmware update can still get in if Bluetooth updates ever fail:
+// join "ZEVA CAN", open http://10.1.1.1/update. It stays up until restart.
+static const char *AP_SSID = "ZEVA CAN";
+static const char *AP_PASSWORD = SECRET_AP_PASSWORD;
+IPAddress apIP(10, 1, 1, 1);
+IPAddress apSubnet(255, 255, 255, 0);
+WebServer server(80);
+static bool rescueWifiActive = false;
+
+static const char rescue_html[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>ZEVA logger rescue</title>
+<style>body{font-family:-apple-system,Arial,sans-serif;background:#121212;color:#e0e0e0;padding:16px;max-width:600px;margin:0 auto}
+a{color:#2e8df3}.card{background:#1e1e1e;border:1px solid #333;border-radius:10px;padding:14px;margin:12px 0}code{color:#efe52c}</style></head>
+<body><h1>ZEVA logger: rescue WiFi</h1>
+<div class="card" id="st">Loading status…</div>
+<div class="card"><b><a href="/update">Install firmware (WiFi)</a></b><br>Choose <code>firmware.bin</code>; the logger restarts into it.
+After it restarts, reconnect (Bluetooth page, or rejoin this WiFi and reload) within 15 minutes so the new firmware is confirmed.</div>
+<script>fetch('/status').then(r=>r.json()).then(s=>{document.getElementById('st').textContent=
+'Firmware v'+s.version+' ('+s.otaState+', '+s.partition+')'+(s.safe?' · SAFE MODE':'')+' · up '+s.uptimeS+' s';}).catch(()=>{});</script>
+</body></html>)rawliteral";
+
+static void startAccessPoint() {
+	if (WiFi.getMode() == WIFI_AP) return;
+	WiFi.disconnect(true);
+	WiFi.mode(WIFI_AP);
+	WiFi.softAPConfig(apIP, apIP, apSubnet);
+	if (WiFi.softAP(AP_SSID, AP_PASSWORD)) {
+		Serial.printf("Access point \"%s\" up at %s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
+	} else {
+		Serial.println("Failed to start access point.");
+	}
+}
+
+// Brings up the access point and the WiFi update page; idempotent. A page
+// load or /status counts as "a client reached the logger" for the rollback
+// safety net, just as before.
+static void startRescueWifi(const char *why) {
+	if (rescueWifiActive) return;
+	rescueWifiActive = true;
+	startAccessPoint();
+	server.on("/", HTTP_GET, [](){
+		otaNoteClientSeen();
+		server.sendHeader("Cache-Control", "no-store");
+		server.send_P(200, "text/html", rescue_html);
+	});
+	server.on("/status", HTTP_GET, [](){
+		otaNoteClientSeen();
+		const esp_partition_t *running = esp_ota_get_running_partition();
+		String json = "{";
+		json += "\"version\":\"" + String(FW_VERSION) + "\",";
+		json += "\"build\":\"" + String(FW_BUILD) + "\",";
+		json += "\"partition\":\"" + String(running ? running->label : "?") + "\",";
+		json += "\"otaState\":\"" + String(otaRunningStateName()) + "\",";
+		json += "\"safe\":" + String(safeMode ? "true" : "false") + ",";
+		json += "\"uptimeS\":" + String(millis() / 1000);
+		json += "}";
+		server.send(200, "application/json", json);
+	});
+	server.on("/reboot", HTTP_POST, [](){ // POST only, so a prefetch can't trigger it
+		server.send(200, "text/plain", "Rebooting");
+		delay(500);
+		ESP.restart();
+	});
+	ElegantOTA.begin(&server);
+	ElegantOTA.onStart([]() {
+		forgetGoodOtherSlot(); // that slot is about to be overwritten
+	});
+	ElegantOTA.onEnd([](bool success) {
+		if (success) clearRevertedFrom(); // a new install supersedes any earlier revert notice
+	});
+	server.begin();
+	DebugLog.printf("[Rescue] WiFi rescue up (%s): join \"%s\", open http://10.1.1.1/update\n", why, AP_SSID);
+}
+
+// Call every loop()
+static void rescueWifiLoop() {
+	if (!rescueWifiActive) return;
+	server.handleClient();
+	ElegantOTA.loop();
 }
 
 static void writeLogHeader(File &file, int totalCellCount);
@@ -1123,8 +1059,9 @@ bool setupCAN() {
 // as a small state machine rather than blocking setup(), so CAN logging and
 // Bluetooth are up within about a second of power-on: the phone page can
 // connect (and set the clock itself) while this is still looking, and
-// whichever sets the clock first wins. The access point waits until this
-// finishes, since the radio is in station mode meanwhile.
+// whichever sets the clock first wins. Then WiFi is switched off (v14+:
+// normal operation is Bluetooth-only), unless rescue WiFi has been asked
+// for meanwhile.
 enum HomeWifiState { HOME_WIFI_CONNECTING, HOME_WIFI_NTP, HOME_WIFI_DONE };
 static const uint32_t HOME_WIFI_CONNECT_TIMEOUT_MS = 10000;
 static const uint32_t HOME_WIFI_NTP_TIMEOUT_MS = 15000;
@@ -1139,7 +1076,7 @@ static void onNtpSync(struct timeval *tv) {
 // Call from setup(). Skipped in safe mode: straight to the access point.
 static void homeWifiBegin() {
 	if (safeMode) {
-		startAccessPoint();
+		startRescueWifi("safe mode");
 		homeWifiState = HOME_WIFI_DONE;
 		return;
 	}
@@ -1153,7 +1090,12 @@ static void homeWifiBegin() {
 static void homeWifiFinish(const char *why) {
 	DebugLog.println(why);
 	if (sntp_enabled()) sntp_stop();
-	startAccessPoint(); // also drops the home WiFi connection
+	if (rescueWifiActive) {
+		startAccessPoint();     // rescue was asked for meanwhile: back to the access point
+	} else {
+		WiFi.disconnect(true);
+		WiFi.mode(WIFI_OFF);    // Bluetooth-only from here
+	}
 	homeWifiState = HOME_WIFI_DONE;
 }
 
@@ -1617,12 +1559,12 @@ static void bleUpdateStatus() {
 	// page from before v11 just reports nothing to upload.) "canAgo" =
 	// seconds since the last CAN frame (-1: none since boot); "sleepIn" =
 	// seconds until deep sleep (-1: not counting down).
-	char json[512];
+	char json[576];
 	int len = snprintf(json, sizeof(json),
 		"{\"fw\":\"%s\",\"ota\":\"%s\",\"time\":%s,\"now\":%ld,\"log\":%s,"
 		"\"gen\":0,\"sess\":%u,\"file\":%u,\"synced\":%u,\"fsFree\":%u,\"heap\":%u,\"minHeap\":%u,"
 		"\"up\":%lu,\"xfer\":%s,\"mtu\":%u,\"upd\":%u,\"evms\":%d,\"evmsErr\":%u,\"aux\":%u,"
-		"\"safe\":%s,\"fs\":%s,\"canAgo\":%ld,\"sleepIn\":%ld}",
+		"\"safe\":%s,\"fs\":%s,\"canAgo\":%ld,\"sleepIn\":%ld,\"rescue\":%s,\"revertedFrom\":\"%s\"}",
 		FW_VERSION, otaRunningStateName(), timeSynced ? "true" : "false",
 		(long)time(nullptr), logFile ? "true" : "false",
 		sessionTotals.count, (unsigned)sessionTotals.bytes, (unsigned)sessionTotals.synced, (unsigned)fsFree,
@@ -1630,7 +1572,8 @@ static void bleUpdateStatus() {
 		(unsigned long)(millis() / 1000), bleXfer.active ? "true" : "false",
 		(unsigned)blePeerMtu, (unsigned)bleOtaState,
 		evmsStatus() == EVMS_UNKNOWN ? -1 : (int)evmsStatus(), (unsigned)evmsError, (unsigned)evmsAuxVoltage,
-		safeMode ? "true" : "false", fsMounted ? "true" : "false", canAgo, sleepCountdownS());
+		safeMode ? "true" : "false", fsMounted ? "true" : "false", canAgo, sleepCountdownS(),
+		rescueWifiActive ? "true" : "false", revertedFrom.c_str());
 	if (len > 0 && len < (int)sizeof(json)) {
 		bleStatusChr->setValue((uint8_t *)json, (size_t)len);
 	}
@@ -1760,6 +1703,7 @@ static void bleOtaBegin(size_t size, const char *hashHex) {
 	bleXfer.abortPending = false;
 	xQueueReset(bleOtaQueue);
 	bleOtaQueueDrops = 0;
+	forgetGoodOtherSlot(); // that slot is about to be overwritten
 	if (!Update.begin(size)) {
 		bleOtaFail(OTA_ERR_BEGIN, Update.errorString());
 		return;
@@ -1795,6 +1739,7 @@ static void bleOtaEnd() {
 		return;
 	}
 	bleOtaState = OTA_DONE;
+	clearRevertedFrom(); // a new install supersedes any earlier revert notice
 	bleOta.notifyPending = true;
 	bleOta.restartAtMs = millis() + 1500; // time for the phone to hear "done"
 	DebugLog.printf("[BLE OTA] Firmware verified and installed (%u packets resent, %u dropped on a full queue); restarting.\n",
@@ -1872,6 +1817,10 @@ static void bleHandleCommand(char source, const char *cmd) {
 			bleOtaEnd();
 		} else if (strcmp(cmd, "ota abort") == 0) {
 			bleOtaAbort("cancelled from the phone");
+		} else if (strcmp(cmd, "rescue wifi") == 0) {
+			// Fallback if Bluetooth firmware updates ever fail: start the
+			// access point and WiFi update page until the next restart
+			startRescueWifi("requested from the phone");
 		} else if (strcmp(cmd, "sleep") == 0) {
 			// For testing (e.g. measuring sleep power on the bench): sleep now.
 			// It wakes on CAN activity, or power-cycle it. Refused while new
@@ -2077,7 +2026,7 @@ static const uint32_t SLEEP_PHONE_GRACE_MS = 600000;
 
 // Seconds until sleep, or -1 if something is keeping it awake
 static long sleepCountdownS() {
-	if (!canSeenSinceBoot || otaPendingVerify || bleOtaBusy() || bleXfer.active) return -1;
+	if (!canSeenSinceBoot || otaPendingVerify || bleOtaBusy() || bleXfer.active || rescueWifiActive) return -1;
 	if (!bootMarkedComplete || homeWifiState != HOME_WIFI_DONE) return -1;
 	uint32_t quietMs = millis() - lastCanFrameMs;
 	long waitMs = (long)SLEEP_AFTER_CAN_QUIET_MS - (long)quietMs;
@@ -2138,6 +2087,10 @@ void setup() {
 	Serial.begin(115200);
 	bootGuardBegin(); // the watchdog covers everything from here on
 	wakeFromSleep();  // releases the CAN pins held during sleep; keeps the clock
+	revertedFrom = revertedFromVersion();
+	if (revertedFrom.length()) {
+		Serial.printf("[Boot] Running the previous firmware: v%s kept failing to start and was reverted.\n", revertedFrom.c_str());
+	}
 	delay(100);
 	otaSafetyBegin(); // before anything that could hang, so the rollback deadline covers it
 
@@ -2183,74 +2136,14 @@ void setup() {
 	bleBegin();
 	feedWatchdog();
 
-	// Then WiFi: look for home WiFi in the background to set the clock; the
-	// access point starts when that finishes (straight away in safe mode).
-	// See HOME WIFI CLOCK CHECK.
+	// Then WiFi: look for home WiFi in the background to set the clock, then
+	// switch WiFi off. In safe mode, rescue WiFi starts instead.
+	// See HOME WIFI CLOCK CHECK and RESCUE WIFI.
 	homeWifiBegin();
 	feedWatchdog();
 
-	// Web routes for the access point's dashboard and WiFi OTA
-	server.on("/", HTTP_GET, [](){
-		otaNoteClientSeen();
-		// Never cache: after an OTA the browser must fetch the new page
-		server.sendHeader("Cache-Control", "no-store");
-		server.send_P(200, "text/html", index_html);
-	});
-
-	// Firmware identity + OTA state, shown on the dashboard
-	server.on("/status", HTTP_GET, [](){
-		otaNoteClientSeen();
-		const esp_partition_t *running = esp_ota_get_running_partition();
-		String json = "{";
-		json += "\"version\":\"" + String(FW_VERSION) + "\",";
-		json += "\"build\":\"" + String(FW_BUILD) + "\",";
-		json += "\"partition\":\"" + String(running ? running->label : "?") + "\",";
-		json += "\"otaState\":\"" + String(otaRunningStateName()) + "\",";
-		json += "\"uptimeS\":" + String(millis() / 1000) + ",";
-		json += "\"heap\":" + String(ESP.getFreeHeap()) + ",";
-		json += "\"minHeap\":" + String(ESP.getMinFreeHeap()) + ",";
-		json += "\"ble\":\"" + String(!bleReady ? "off" : (bleConnected ? "connected" : "advertising")) + "\"";
-		json += "}";
-		server.send(200, "application/json", json);
-	});
-
-	// POST only, so a browser prefetch or stray link can't trigger it
-	server.on("/reboot", HTTP_POST, [](){
-		server.send(200, "text/plain", "Rebooting");
-		delay(500); // let the response go out
-		ESP.restart();
-	});
-
-	// Chart.js for the dashboard, stored gzipped (see tools/embed_chartjs.py)
-	server.on("/chart.js", HTTP_GET, [](){
-		server.sendHeader("Content-Encoding", "gzip");
-		server.sendHeader("Cache-Control", "max-age=86400");
-		server.send_P(200, "application/javascript", (const char *)CHARTJS_GZ, CHARTJS_GZ_LEN);
-	});
-
-	server.on("/data", HTTP_GET, [](){
-		otaNoteClientSeen();
-		String json = "{";
-		json += "\"voltage\":" + String(packVoltage) + ",";
-		json += "\"current\":" + String(packCurrent) + ",";
-		json += "\"cells\":[";
-
-		bool firstCell = true;
-		for (int m = 0; m < MAX_BMS_MODULES; m++) {
-			uint8_t cellsInThisModule = getModuleCellCount(m);
-			for (int c = 0; c < cellsInThisModule; c++) {
-				if (!firstCell) json += ",";
-				json += String(bmsModules[m].volts[c]);
-				firstCell = false;
-			}
-		}
-		json += "]}";
-		server.send(200, "application/json", json);
-	});
-
-	ElegantOTA.begin(&server);
-	server.begin();
-	DebugLog.println("Web Server initialized. Waiting for CAN data; rows are logged once the clock is set (home WiFi or the phone).");
+	// Normal operation is Bluetooth-only: no web server (see RESCUE WIFI)
+	DebugLog.println("Ready. Waiting for CAN data; rows are logged once the clock is set (home WiFi or the phone).");
 	feedWatchdog();
 
 	Serial.printf("[Heap] End of setup — free: %u, largest block: %u\n",
@@ -2388,10 +2281,9 @@ void loop() {
 	}
 	logScheduler();
 
-	// 2. Dashboard / WiFi OTA requests from access point clients, the OTA
-	// rollback safety net, and the Bluetooth interface
-	server.handleClient();
-	ElegantOTA.loop();
+	// 2. Rescue WiFi (only when up), the OTA rollback safety net, and the
+	// Bluetooth interface
+	rescueWifiLoop();
 	otaSafetyLoop();
 	bleLoop();
 	sleepLoop();

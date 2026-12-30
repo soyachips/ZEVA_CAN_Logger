@@ -2,7 +2,7 @@
 
 What's done, what's been checked on real hardware, and what's still outstanding. Kept up to date as work happens; see the [README](README.md) for how everything works.
 
-*Last updated: 31 Dec 2026. Latest firmware: v13 (built, not yet on the board).*
+*Last updated: 31 Dec 2026. Latest firmware: v14 (built, not yet on the board).*
 
 ## Right now: the logger is unreachable
 v11 ran fine and was confirmed, then hung at startup before WiFi or Bluetooth came up (steady 0.15 W, no radio) — no over-the-air way back in. Firmware v12+ adds a boot watchdog and safe mode so this can't happen again, but getting v13 onto the board needs a cable once.
@@ -11,14 +11,16 @@ v11 ran fine and was confirmed, then hung at startup before WiFi or Bluetooth ca
 - [ ] Wire it: adapter TX → board RX0, adapter RX → board TX0, GND → GND
 - [ ] Capture the v11 boot log (`pio device monitor -p COMx -b 115200`, press EN) to confirm where it hangs
 - [ ] Erase stored data (old data isn't needed): `pio pkg exec -p tool-esptoolpy -- esptool.py --chip esp32s3 --port COMx erase_region 0x410000 0xBE0000`
-- [ ] Flash v13: `pio run -e esp32s3 -t upload --upload-port COMx` (BOOT/EN sequence if needed; image also saved at `.pio/recovery/firmware-v13.bin`)
-- [ ] Check it comes up: Bluetooth within ~1 s, `ZEVA CAN` WiFi within ~25 s, page connects, `v13 · valid`
+- [ ] Flash v14: `pio run -e esp32s3 -t upload --upload-port COMx` (BOOT/EN sequence if needed; image also saved at `.pio/recovery/firmware-v14.bin`)
+- [ ] Check it comes up: Bluetooth within ~1 s, page connects, `v14 · valid`; WiFi is off in normal use (rescue WiFi only on request or in safe mode)
 - [ ] Deliberate safe-mode test (a test build that hangs at boot should come up in safe mode after 3 resets, with the page's banner and **Erase stored data** working)
 
 ## Bench tests (after recovery)
 - [ ] **Sleep now (test)** on the Status card: note the sleep power on the bench supply (expect ~0.12–0.18 W with the SN65HVD230 module)
 - [ ] Confirm it wakes on CAN traffic (needs a CAN source), or at least that a power-cycle brings it back
-- [ ] A Bluetooth firmware update from v13 still works (install v13 again, or a version bump)
+- [ ] A Bluetooth firmware update from v14 still works (install v14 again, or a version bump)
+- [ ] **Start rescue WiFi** from the page: `ZEVA CAN` appears, `10.1.1.1` shows the rescue page, a WiFi install via `/update` works and confirms
+- [ ] Automatic revert: once v14 has started cleanly 5 times (known good), install a test build that hangs at boot — after 3 watchdog resets it should switch back to v14 by itself, and the page should show "Running the previous firmware"
 
 ## Bike tests
 - [ ] Wire the logger to the bike's always-on 12V (check the board's input is rated for automotive 12V; add a TVS diode if unsure)
@@ -46,16 +48,16 @@ From the 31 Dec 2026 design review, in suggested order. The goal behind all of t
 - [ ] Read the v11 boot log and fix the actual cause, rather than relying only on safe mode to contain it
 
 **2. Safe mode reverts to the previous firmware by itself**
-- [ ] If a recently installed version fails to start 3 times in a row, switch back to the previous image (still in the other OTA slot), even though the new one was confirmed — or at least offer **Revert to previous firmware** in safe mode. Closes the gap v11 fell through: rollback currently only protects an image until it's confirmed
+- [x] If a recently installed version fails to start 3 times in a row, switch back to the previous image (still in the other OTA slot), even though the new one was confirmed — or at least offer **Revert to previous firmware** in safe mode. Closes the gap v11 fell through: rollback currently only protects an image until it's confirmed — **built in v14**: a new build is on probation until 5 clean starts; 3 failed starts in a row revert to the previous slot, but only if that slot completed its own probation (so never into pre-v14 firmware like the v11 that hung); otherwise safe mode. Not yet tested on the board
 
 **3. Bluetooth as the only radio in normal use**
-- [ ] Keep the WiFi access point and WiFi update page only as a rescue mode inside safe mode
-- [ ] Remove the on-board dashboard and embedded Chart.js from normal operation (less code; ~100 mA less while awake; no WiFi/Bluetooth memory contention or radio sharing; no startup WiFi state machine)
+- [x] Keep the WiFi access point and WiFi update page only as a rescue mode inside safe mode — **built in v14** (rescue WiFi starts in safe mode, or from the page's **Start rescue WiFi** button)
+- [x] Remove the on-board dashboard and embedded Chart.js from normal operation (less code; ~100 mA less while awake; no WiFi/Bluetooth memory contention or radio sharing; no startup WiFi state machine) — **built in v14** (firmware 1.13 → 1.05 MB; `include/chartjs_gz.h` and `tools/embed_chartjs.py` removed)
 - [ ] If sleep clock drift turns out small, drop the home-WiFi clock check too (the phone sets the time every ride) — also takes the home WiFi password out of the firmware
 
 **4. Record more of what matters for cell health**
 - [ ] Add state of charge (EVMS Broadcast Status bytes 1–2, Ah remaining) to every row, so cells can be compared at similar charge levels
-- [ ] Decode the BMS modules' 4th packet (currently received but ignored), likely temperatures — needs ZEVA's BMS12 CAN protocol document — and log them, so winter vs summer doesn't look like degradation
+- [ ] Decode the BMS modules' temperature packet (BPID+4, 2 bytes: two sensors per module, °C + 40, 0 = no sensor; currently received but ignored) and log one column per fitted sensor, so winter vs summer doesn't look like degradation. The Drive script must read columns by header name first
 - [ ] Per-charge capacity estimate: each cell's voltage rise per Ah during a steady charge (a cell that's lost capacity rises faster) — the clearest "replace it" signal
 - [ ] `rebuildIndex()` in the upload script to recompute every session's figures from the stored CSVs when a figure's definition changes
 
@@ -74,8 +76,8 @@ From the 31 Dec 2026 design review, in suggested order. The goal behind all of t
 - [ ] Split `sessions-index.json` per year if it ever gets slow (about 1 MB after a few years)
 
 **Open questions**
-- [ ] Find ZEVA's BMS12 CAN protocol document (what packet 4 contains)
-- [ ] Confirm it's OK to lose the WiFi dashboard and WiFi updates in normal use (kept only as safe-mode rescue)
+- [x] Find ZEVA's BMS12 CAN protocol document — supplied 31 Dec 2026: packet 4 is two module temperatures (°C + 40, 0 = not fitted). With the EVMS3 document, that covers state of charge (Broadcast Status bytes 1–2, Ah remaining) and module temperatures
+- [x] Confirm it's OK to lose the WiFi dashboard and WiFi updates in normal use (kept only as safe-mode rescue) — confirmed 31 Dec 2026
 
 Suggested order: recovery (with 1) → 2 + 3 as one release → bike tests → 4 → 5 and 6 alongside.
 
@@ -88,6 +90,7 @@ Verified on the real board unless noted.
 - **Firmware updates over Bluetooth** (v7–v9): ~11 KB/s, about 2 minutes; iOS feature-cache refresh (v8) verified
 - **EVMS state and logging rules** (v10): Running / Charging / 12V decoded; ~11× less data — replayed against a real ride
 - **One file per ride and charge, home WiFi sync removed** (v11): Apps Script v2, no duplicate rows — simulated end to end (v11 then hung on the board, see above)
+- **Bluetooth-only with rescue WiFi, and automatic revert to the previous firmware** (v14) — built, not yet on the board
 - **Boot watchdog, safe mode, erase from the page, CAN and Bluetooth first at startup** (v12) — built, not yet on the board
 - **Deep sleep on always-on 12V, wake on CAN** (v13) — built, not yet on the board
 - **Cell health figures** (Code.gs v3): checked against the September ride — flags cell 26 and ranks 24, 14, 1 next, matching `CELL_HEALTH.md`

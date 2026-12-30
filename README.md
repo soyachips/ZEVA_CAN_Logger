@@ -1,6 +1,6 @@
 # ZEVA ESP32 Cell Voltage Logger
 
-An ESP32-S3-based logger for ZEVA BMS CAN data. It listens for ZEVA BMS and EVMS packets on CAN and logs pack and cell voltages to its internal flash, one CSV file per ride and per charge. A web page on GitHub Pages, opened in the Bluefy browser on iPhone, talks to it over Bluetooth LE: it sets the logger's clock, shows live cell voltages, syncs the stored rides and charges to Google Drive through the phone's internet (automatically while the page is open), and installs firmware updates — no WiFi needed. The logger also hosts its own WiFi access point with a dashboard and a WiFi firmware-update page, kept as a fallback.
+An ESP32-S3-based logger for ZEVA BMS CAN data. It listens for ZEVA BMS and EVMS packets on CAN and logs pack and cell voltages to its internal flash, one CSV file per ride and per charge. A web page on GitHub Pages, opened in the Bluefy browser on iPhone, talks to it over Bluetooth LE: it sets the logger's clock, shows live cell voltages, syncs the stored rides and charges to Google Drive through the phone's internet (automatically while the page is open), and installs firmware updates — no WiFi needed. In normal use the logger is Bluetooth-only; its own WiFi access point with a firmware-update page comes up only as a rescue route.
 
 ## Current behavior
 - uses ESP32 TWAI (native CAN) on pins `TX=IO12`, `RX=IO14` at 250 kbps
@@ -9,10 +9,10 @@ An ESP32-S3-based logger for ZEVA BMS CAN data. It listens for ZEVA BMS and EVMS
 - stores each ride and each charge as its own CSV on a LittleFS partition in internal flash, only once the clock has been set this boot (by NTP over home WiFi at boot, or by the phone over Bluetooth) — see [Session files](#session-files)
 - deletes a session from the logger once the phone has confirmed all of it is on Drive; if flash fills up (about 11.8 MB usable), logging pauses until a sync frees space
 - advertises a Bluetooth LE service (`ZEVA CAN`) for the phone page; syncing and firmware updates need a passkey-paired link — see [Bluetooth (BLE) interface](#bluetooth-ble-interface)
-- hosts a WiFi access point (`ZEVA CAN`, device at `10.1.1.1`) serving a live dashboard plus firmware OTA updates at `/update` via ElegantOTA — see [Flashing firmware over WiFi](#flashing-firmware-over-wifi-ota)
-- every firmware update, over Bluetooth or WiFi, rolls back automatically if the new image isn't confirmed — see [Automatic rollback](#automatic-rollback-ota-safety-net)
+- is Bluetooth-only in normal use (v14+); a WiFi access point (`ZEVA CAN`, `10.1.1.1`) with a firmware-update page comes up only in safe mode or when asked for from the page — see [Rescue WiFi](#rescue-wifi-fallback-updates)
+- every firmware update, over Bluetooth or WiFi, rolls back automatically if the new image isn't confirmed, and a new version that keeps failing to start reverts to the previous one by itself (v14+) — see [Automatic rollback](#automatic-rollback-ota-safety-net) and [Automatic revert](#automatic-revert-to-the-previous-firmware)
 - on always-on 12V, deep-sleeps while the bike is off and wakes on CAN activity, keeping its clock — see [Power](#power)
-- a watchdog resets the logger if it ever gets stuck, and after 3 failed startups in a row it starts in **safe mode** (storage skipped, Bluetooth and WiFi up) so it can always be updated or have its storage erased from the page — see [Safe mode](#boot-watchdog-and-safe-mode)
+- a watchdog resets the logger if it ever gets stuck, and after 3 failed startups in a row it starts in **safe mode** (storage skipped, Bluetooth and rescue WiFi up) so it can always be updated or have its storage erased from the page — see [Safe mode](#boot-watchdog-and-safe-mode)
 - can optionally mirror boot/connectivity events (not raw telemetry) to a `/log.txt` debug file in flash — off by default, see [Debug/event log](#debugevent-log-logtxt)
 
 Firmware before v11 also synced to Drive by itself over home WiFi when the bike sat idle at home. That was removed in v11: the phone page replaces it.
@@ -45,7 +45,7 @@ On always-on 12V the logger **deep-sleeps while the bike is off** and wakes by i
 The page's Status card shows **Sleep**: "Stays awake (no CAN traffic since starting)", "Awake (bike on)", or "Sleeps in m:ss unless CAN traffic resumes".
 
 ## Flash storage
-`partitions.csv` splits the 16 MB flash into two 2 MB OTA app slots (the firmware is about 1.13 MB as of v13) and an 11.875 MB LittleFS data partition holding the [session files](#session-files) in `/sessions/` and the optional `/log.txt`. The partition is formatted automatically on first boot.
+`partitions.csv` splits the 16 MB flash into two 2 MB OTA app slots (the firmware is about 1.05 MB as of v14) and an 11.875 MB LittleFS data partition holding the [session files](#session-files) in `/sessions/` and the optional `/log.txt`. The partition is formatted automatically on first boot.
 
 The firmware stops writing rows when less than 32 KB of free space is left, logs a "Storage full" message once, and carries on printing rows to Serial. Logging resumes once a sync deletes finished sessions. At the [logging rate](#logging-rate) that's roughly 6 hours of unsynced riding, or dozens of charges.
 
@@ -53,7 +53,7 @@ Changing `partitions.csv` moves the data partition, so flash the board over seri
 
 ## Setup
 1. Copy `include/secrets.h.example` to `include/secrets.h` and fill in your real values (this file is gitignored and never committed):
-   - `SECRET_AP_PASSWORD` — WPA2 password (8-63 characters) for the logger's own `ZEVA CAN` access point. Anyone who joins the AP can flash firmware at `/update`, so don't leave it weak
+   - `SECRET_AP_PASSWORD` — WPA2 password (8-63 characters) for the logger's rescue WiFi access point (`ZEVA CAN`). Anyone who joins it while it's up can flash firmware at `/update`, so don't leave it weak
    - `SECRET_HOME_SSID` / `SECRET_HOME_PASSWORD` — your home WiFi, used only to set the clock by NTP at boot (the phone also sets it whenever the page connects)
    - `SECRET_BLE_PASSKEY` — a 6-digit Bluetooth pairing passkey of your choice (a number, no quotes, not `123456`), entered on the phone the first time the web page syncs or updates. The build stops with an error if it's missing
 2. Build and flash with PlatformIO (`pio run --target upload`). This board's auto-reset circuit isn't reliable — if you see `Wrong boot mode detected`, hold **BOOT**, tap **EN/RESET** once, keep holding BOOT until the upload starts connecting, then release.
@@ -61,9 +61,7 @@ Changing `partitions.csv` moves the data partition, so flash the board over seri
 
 (`SECRET_UPLOAD_SCRIPT_PATH`, used by the home-WiFi sync before v11, is no longer read by the firmware; an old `secrets.h` that still defines it builds fine.)
 
-The dashboard's charting library (Chart.js) is built into the firmware and served from `/chart.js`, because the access point has no internet. It's stored gzipped in `include/chartjs_gz.h`; to change the Chart.js version, run `python tools/embed_chartjs.py <version>` and rebuild.
-
-The access point's SSID and addressing (`AP_SSID`, `apIP`, `apSubnet`) are set near the top of `src/main.cpp`: SSID `ZEVA CAN`, subnet `10.1.1.0/24`, device at `10.1.1.1`, clients get addresses from `10.1.1.2` up by DHCP.
+(Before v14 the firmware also served a live dashboard over its access point, with Chart.js embedded in `include/chartjs_gz.h`; both are gone — the phone page shows live data over Bluetooth.)
 
 ### Google Apps Script upload endpoint
 The web page uploads to a Google Apps Script web app, [`google-apps-script/Code.gs`](google-apps-script/Code.gs), which writes into your Drive:
@@ -116,12 +114,11 @@ Timestamps in rows logged before firmware v5 are an hour off for most of the yea
 `removeDemoData()` deletes them all again (to Drive's Bin). It only removes sessions that are both flagged demo and have a demo ID (an 8-character suffix starting `de30`; real and imported sessions always have 4), so real data can't be touched. Running `createDemoData()` twice replaces the demo sessions rather than doubling them.
 
 ## Boot sequence
-1. Start the boot watchdog and decide whether this is a [safe-mode](#boot-watchdog-and-safe-mode) boot.
+1. Start the boot watchdog; if a new firmware on probation has failed to start 3 times in a row, [revert to the previous one](#automatic-revert-to-the-previous-firmware); otherwise decide whether this is a [safe-mode](#boot-watchdog-and-safe-mode) boot.
 2. Mount flash (skipped in safe mode). Nothing else touches storage during boot.
 3. Initialize CAN and start Bluetooth advertising — about a second after power-on, so logging and the phone page are ready straight away.
-4. Start looking for home WiFi **in the background** (from `loop()`, up to 10 s): if found, set the clock by NTP (up to 15 s), then disconnect. Meanwhile the phone page can already connect and set the clock itself; whichever comes first wins. (Skipped in safe mode.)
-5. When that finishes, start the `ZEVA CAN` access point at `10.1.1.1` with the web dashboard + WiFi OTA server — within about 25 s of power-on at worst, immediately in safe mode.
-6. About 10 s after boot: storage housekeeping — delete pre-v11 files and sessions that are already fully synced.
+4. Start looking for home WiFi **in the background** (from `loop()`, up to 10 s): if found, set the clock by NTP (up to 15 s). Meanwhile the phone page can already connect and set the clock itself; whichever comes first wins. Then WiFi switches off — normal operation is Bluetooth-only. (In safe mode this step is skipped and [rescue WiFi](#rescue-wifi-fallback-updates) starts instead.)
+5. About 10 s after boot: storage housekeeping — delete pre-v11 files and sessions that are already fully synced.
 
 Before v12, the home-WiFi check blocked startup, so Bluetooth and CAN only started 10–25 s after power-on (the start of a ride wasn't logged, and the page couldn't find the logger yet).
 
@@ -179,11 +176,11 @@ Service `e7a10000-3c5b-4f8e-9d21-6b0f2a9c4d17`; all characteristic UUIDs share t
 
 | Characteristic | UUID | Properties | Contents |
 |---|---|---|---|
-| Status | `e7a10001-…` | read | JSON, refreshed every second: `fw`, `ota` (OTA state), `safe` (safe mode, v12+), `fs` (storage mounted, v12+), `time` (clock set?), `now` (Unix time), `log` (a session file open?), `sess` (session files stored), `file` (their total size), `synced` (how much of that is confirmed on Drive), `fsFree`, `heap`, `minHeap`, `up` (seconds), `xfer` (stream running?), `mtu`, `upd` (firmware-update state), `evms` (EVMS state: 0 Idle, 1 Precharging, 2 Running, 3 Charging, 4 Stopped, 5 Setup, −1 no EVMS status for 3 s), `evmsErr` (EVMS error code, 0 = none) and `aux` (12V battery, 0.1 V). `gen` is always 0 from v11 (it was the single data file's ID before); from v13, `canAgo` (seconds since the last CAN frame, −1 if none since starting) and `sleepIn` (seconds until deep sleep, −1 if something is keeping it awake) |
+| Status | `e7a10001-…` | read | JSON, refreshed every second: `fw`, `ota` (OTA state), `safe` (safe mode, v12+), `fs` (storage mounted, v12+), `time` (clock set?), `now` (Unix time), `log` (a session file open?), `sess` (session files stored), `file` (their total size), `synced` (how much of that is confirmed on Drive), `fsFree`, `heap`, `minHeap`, `up` (seconds), `xfer` (stream running?), `mtu`, `upd` (firmware-update state), `evms` (EVMS state: 0 Idle, 1 Precharging, 2 Running, 3 Charging, 4 Stopped, 5 Setup, −1 no EVMS status for 3 s), `evmsErr` (EVMS error code, 0 = none) and `aux` (12V battery, 0.1 V). `gen` is always 0 from v11 (it was the single data file's ID before); from v13, `canAgo` (seconds since the last CAN frame, −1 if none since starting) and `sleepIn` (seconds until deep sleep, −1 if something is keeping it awake); from v14, `rescue` (rescue WiFi up) and `revertedFrom` (version the logger reverted away from, empty if none) |
 | Control | `e7a10002-…` | write | UTF-8 text commands: `time <unix seconds UTC>` sets the clock; `list` streams the session list on Data, one `<id>,<size>,<synced>,<1 if current>` line per session; `get <session id> <offset>` streams that session from the offset to its current size (refused — aborted — if there's no such session); `stop` cancels a stream |
 | Data | `e7a10003-…` | notify | Stream packets: 4-byte little-endian offset, then the bytes at that offset. A packet with no bytes and offset equal to the total size marks the end; offset `0xFFFFFFFF` means the stream was aborted (phone disconnected, no such session, or the session was deleted meanwhile) |
 | Live | `e7a10004-…` | notify | One pack snapshot per second while subscribed, split across packets as `[frame#][part][part count]` + a slice of `[u16 packV in 0.1 V][i32 packI in mA][u16 cell count][u16 cell mV …]`, all little-endian. Lossy: a frame that can't be fully sent is dropped |
-| Commit | `e7a10005-…` | write, **paired only** | UTF-8 text: `pair` (no-op, used to trigger pairing up front; also confirms a `pending-verify` firmware image); `ack <session id> <offset>` — everything before `offset` of that session is safely on Drive: moves its offset forward (never back), and deletes a finished session once all of it is confirmed. Also `ota begin <size> <sha256 hex>`, `ota end`, `ota abort` (see Firmware update over Bluetooth), `erase storage` (v12+: reformat storage and restart, see [Safe mode](#boot-watchdog-and-safe-mode)), and `sleep` (v13+: deep-sleep now, for testing; refused while new firmware is unconfirmed — see [Power](#power)). Requires an encrypted, passkey-authenticated (bonded) link, enforced by NimBLE |
+| Commit | `e7a10005-…` | write, **paired only** | UTF-8 text: `pair` (no-op, used to trigger pairing up front; also confirms a `pending-verify` firmware image); `ack <session id> <offset>` — everything before `offset` of that session is safely on Drive: moves its offset forward (never back), and deletes a finished session once all of it is confirmed. Also `ota begin <size> <sha256 hex>`, `ota end`, `ota abort` (see Firmware update over Bluetooth), `erase storage` (v12+: reformat storage and restart, see [Safe mode](#boot-watchdog-and-safe-mode)), `sleep` (v13+: deep-sleep now, for testing; refused while new firmware is unconfirmed — see [Power](#power)), and `rescue wifi` (v14+: start the rescue WiFi access point and update page until restart — see [Rescue WiFi](#rescue-wifi-fallback-updates)). Requires an encrypted, passkey-authenticated (bonded) link, enforced by NimBLE |
 | OTA | `e7a10006-…` | write, write without response (**paired only**), notify | Firmware image packets `[u32 offset][bytes]`. Notifies progress `[u32 bytes received][u8 state][u8 error][u32 end of last packet seen]`: state 0 idle, 1 receiving, 2 verifying, 3 installed (restarting), 4 failed |
 
 A stream covers a session as it was when `get` arrived; rows logged meanwhile can be fetched with another `get` from where it ended. Because the commands are plain text, the protocol can be poked at with a generic BLE app such as **nRF Connect**.
@@ -209,49 +206,52 @@ The logger has no screen, so it uses a fixed passkey (`SECRET_BLE_PASSKEY`) as i
 
 iOS caches the list of services and characteristics of a bonded device, so after an update that adds a characteristic, a phone paired with the older firmware won't see it (this happened going from v6 to v7). From v8, `BLE_GATT_LAYOUT_VERSION` in `src/main.cpp` is stored in NVS; when a new build's value differs, the logger sends a Service Changed indication the next time the bonded phone reconnects with encryption, which makes iOS rediscover. **Bump it whenever a service or characteristic is added, removed or changes properties.** If the phone still can't see something, the page shows a banner with the fallback: Forget This Device, then reconnect and re-pair.
 
-## Flashing firmware over WiFi (OTA)
-The usual way to update is over Bluetooth from the web page (above). This WiFi way is the fallback.
+## Rescue WiFi (fallback updates)
+From v14 the logger is **Bluetooth-only in normal use**: no access point, web server or on-board dashboard (less code, roughly 100 mA less while awake, no WiFi/Bluetooth memory contention). Home WiFi is still used briefly at startup to set the clock, then WiFi switches off.
 
-1. **Build (don't flash) the new firmware**: `pio run -e esp32s3`. This produces `.pio/build/esp32s3/firmware.bin` on your computer — it does not touch the ESP32.
-2. **Power on the ESP32** and wait about 10 seconds (it checks for home WiFi first, then starts its access point).
-3. **Join the `ZEVA CAN` WiFi network** from your computer or phone, using `SECRET_AP_PASSWORD`. Your device may warn the network has no internet; stay connected anyway.
-4. **Open `http://10.1.1.1/update`** in a browser.
-5. Choose `firmware.bin` on that page and upload it. The board flashes and reboots into the new firmware automatically.
+WiFi comes back only as a **rescue route** for installing firmware if Bluetooth updates ever fail:
+- **automatically in safe mode**, or
+- **on request**: the page's **Start rescue WiFi** button (Firmware update card, paired, two taps; Commit `rescue wifi`). It stays on until the logger restarts, and the logger doesn't sleep meanwhile.
 
-**From a phone instead of a laptop**: get `firmware.bin` into the Files app first (e.g. download it from Drive — not just preview it), *before* joining `ZEVA CAN`, since that network has no internet. Then join it, open `http://10.1.1.1/update` and upload the file the same way.
+To install over rescue WiFi:
+1. **Build** the firmware (`pio run -e esp32s3`) and get `.pio/build/esp32s3/firmware.bin` onto the phone's Files app (or a laptop) *before* joining, since the logger's network has no internet.
+2. **Join the `ZEVA CAN` WiFi network** using `SECRET_AP_PASSWORD`. iOS may warn it has no internet; stay connected (and if the page stops loading after a restart, check iOS hasn't hopped back to home WiFi).
+3. **Open `http://10.1.1.1`** (a small rescue page with the firmware status) and follow **Install firmware**, or go straight to `http://10.1.1.1/update`. Upload `firmware.bin`; the logger restarts into it.
+4. **Reconnect within 15 minutes** (the Bluetooth page, or rejoin the WiFi and reload `10.1.1.1`) so the new firmware is confirmed.
 
-**iPhone tip**: after the board reboots, iOS may quietly switch back to a network with internet (e.g. home WiFi), leaving the dashboard stuck on "Firmware: loading...". Check you're still joined to `ZEVA CAN`, or temporarily turn off Auto-Join for your home network.
+The rescue WiFi network's name and addressing (`AP_SSID`, `apIP`, `apSubnet` in `src/main.cpp`): SSID `ZEVA CAN`, device at `10.1.1.1`, clients get addresses by DHCP.
 
 ### Automatic rollback (OTA safety net)
 There's no USB recovery path in normal use, so a new image has to prove it still lets you back in before it's kept. The Arduino-ESP32 bootloader has app rollback enabled: a freshly flashed image boots in the `pending-verify` state, and if the chip resets while it's still pending, the bootloader goes back to the previous image.
 
-The firmware confirms a new image only once **a client has loaded the WiFi dashboard (or `/data` / `/status`), or the web page has written `pair` over a paired Bluetooth link, and it has been up for 30 seconds**. (The page does that automatically whenever it connects to firmware that's still `pending-verify`.) If that hasn't happened within **15 minutes** of boot — because the image crashes, hangs, or neither Bluetooth nor the access point works — it rolls itself back.
+The firmware confirms a new image only once **the web page has written `pair` over a paired Bluetooth link (or a client has loaded the rescue WiFi page or `/status`), and it has been up for 30 seconds**. (The page does that automatically whenever it connects to firmware that's still `pending-verify`, including right after a Bluetooth update.) If that hasn't happened within **15 minutes** of boot — because the image crashes, hangs, or Bluetooth doesn't work — it rolls itself back. The page's Status card shows the firmware state:
 
-**So after every update, reach the logger within 15 minutes:** connect from the web page over Bluetooth (after a Bluetooth update the page reconnects by itself), or rejoin `ZEVA CAN` and open `http://10.1.1.1`. The WiFi dashboard's status line shows:
-
-| Field | Meaning |
+| State | Meaning |
 |---|---|
-| `v<N> (built <date time>)` | `FW_VERSION` near the top of `src/main.cpp` — bump it for every update so you can tell images apart |
-| `app0` / `app1` | Which OTA slot is running; flips on every successful update |
 | `pending-verify` | New image, not yet confirmed — it will roll back if the board resets now |
-| `valid` | Confirmed; this is the image the board falls back to from now on |
+| `valid` | Confirmed |
 | `new` | The bootloader doesn't support rollback — the safety net isn't active |
 
-The dashboard also has a **Reboot Logger** button (tap twice; `POST /reboot`).
+Bump `FW_VERSION` (top of `src/main.cpp`) for every update so you can tell images apart.
 
 This was verified on the real board: v1 → v2 flipped `app0` → `app1` and confirmed, and a test build that never confirmed itself (`OTA_TEST_NEVER_CONFIRM = true`) went back to v2 on reboot. Keep `OTA_TEST_NEVER_CONFIRM = false` in normal builds.
 
-**Every future build must keep the safety block** (`verifyRollbackLater()`, `otaSafetyBegin()` / `otaSafetyLoop()`, the `otaNoteClientSeen()` calls in the dashboard handlers and the Bluetooth `pair` command), or the image *after* it loses this protection. On its own it can't catch an image that runs and confirms itself but breaks later — that's what safe mode (below) is for — and partition-table changes still can't be done over OTA.
+**Every future build must keep the safety block** (`verifyRollbackLater()`, `otaSafetyBegin()` / `otaSafetyLoop()`, the Bluetooth `pair` command and the `otaNoteClientSeen()` calls in the rescue page handlers), or the image *after* it loses this protection. Partition-table changes still can't be done over OTA.
+
+### Automatic revert to the previous firmware
+Rollback only protects an image until it's confirmed. v11 found the gap: it ran fine and was confirmed, then a later startup hung — no rollback. From v14, a new build is **on probation until it has started cleanly 5 times** (each start running a full minute, `PROBATION_CLEAN_BOOTS`). If a build on probation fails to start 3 times in a row (watchdog or crash resets), the logger **switches back to the previous firmware** in the other OTA slot and restarts into it, instead of stopping in safe mode. The page then shows a banner: "Running the previous firmware. vN kept failing to start…" until the next install.
+
+It only ever reverts to a slot whose firmware itself **completed its probation under this logic** (recorded as `good_<slot>` in NVS, cleared the moment an update starts overwriting that slot). So it can't revert into firmware from before v14 — for example the v11 that hung, still sitting in the other slot after a serial recovery. When there's no such slot, safe mode (below) is the fallback, as before. ESP-IDF also validates the image before switching.
 
 ### Boot watchdog and safe mode
-Rollback only protects an image until it's confirmed. Firmware v11 found the gap: it ran fine and was confirmed, then a later startup got stuck in its storage code before WiFi or Bluetooth started — no radio, no way to update, no rollback (the board drew a steady 0.15 W instead of ~0.5 W). From v12:
+From v12:
 - **The main task is watched by the task watchdog** from the first line of `setup()`, through every `loop()`. If it's stuck for 30 s (`TASK_WDT_TIMEOUT_S`) the chip resets instead of hanging forever. Mounting or formatting storage gets 240 s (`STORAGE_WDT_TIMEOUT_S`), since formatting the 11.8 MB partition can legitimately take a minute or more.
-- **Resets caused by a watchdog or crash are counted** in RTC memory, which survives resets but not power cuts — so ordinary key-off power loss never counts. After 3 in a row (`SAFE_MODE_AFTER_FAILED_BOOTS`), the logger **starts in safe mode**: storage isn't touched at all (nothing is logged), home WiFi is skipped, but the access point and Bluetooth start, so a firmware update can always get in. The count clears once a startup has run for a minute.
+- **Resets caused by a watchdog or crash are counted** in RTC memory, which survives resets but not power cuts — so ordinary power loss never counts. After 3 in a row (`SAFE_MODE_AFTER_FAILED_BOOTS`) — and if there's no known-good previous firmware to revert to — the logger **starts in safe mode**: storage isn't touched at all (nothing is logged), home WiFi is skipped, but Bluetooth and rescue WiFi start, so a firmware update can always get in. The count clears once a startup has run for a minute.
 - **The page shows a safe-mode banner** with **Erase stored data and restart** (two taps, paired only): it reformats the storage partition (every stored session is lost) and restarts — a way out of a damaged filesystem without a cable. Over Bluetooth it's Commit `erase storage`.
-- Storage housekeeping that used to run during boot now runs 10 s after it, under the watchdog.
+- Storage housekeeping runs 10 s after startup, under the watchdog, not during it.
 
 ### Recovery over serial (USB-to-serial adapter)
-Needed only when neither Bluetooth nor the access point comes up at all (as with v11 before safe mode existed). Use a 3.3V adapter (CP2102, CH340): adapter TX → board RX0, adapter RX → board TX0, GND → GND; power the board as usual.
+Needed only when neither Bluetooth nor rescue WiFi comes up at all (as with v11 before safe mode existed). Use a 3.3V adapter (CP2102, CH340): adapter TX → board RX0, adapter RX → board TX0, GND → GND; power the board as usual.
 1. **See where it stops**: `pio device monitor -p COMx -b 115200`, then reset the board (EN). The boot log shows each step.
 2. **Erase stored data** (optional; all sessions are lost): `pio pkg exec -p tool-esptoolpy -- esptool.py --chip esp32s3 --port COMx erase_region 0x410000 0xBE0000` (the `spiffs` partition from `partitions.csv`). The next boot formats it.
 3. **Flash firmware**: `pio run -e esp32s3 -t upload --upload-port COMx`, using the BOOT/EN sequence from [Setup](#setup) if it doesn't connect. This also resets which OTA slot boots.
@@ -264,7 +264,6 @@ A single evergreen text file in flash storage that mirrors boot, WiFi/NTP, sessi
 ## Known limitations
 - The phone page needs a Web Bluetooth browser — Bluefy on iPhone, since no iOS browser engine supports it — and its Apps Script URL lives only in that browser's storage, so it has to be re-entered if Bluefy's website data is cleared. Syncing (and auto-sync) only happens while the page is open in the foreground; iOS suspends it in the background.
 - The Apps Script rewrites a session's whole Drive file on each upload (Apps Script can't append), which is fine at a few MB per session but would slow down for an unusually long single session.
-- The access point is always on, which adds roughly 100 mA of draw compared with the radio being off.
 - Flash storage is limited to about 11.8 MB. If rides go unsynced for long enough, logging pauses once storage is full and those rows are lost.
 - On always-on 12V, deep sleep and CAN wake-up (v13) haven't been tested on the bike yet. Sleep current depends on the board's regulator and CAN transceiver — measure it (Status card's **Sleep now (test)**). The sleep clock drifts more than the awake one; the phone corrects it each ride and home WiFi at each wake.
 - After a power loss (12V battery disconnected), or if powered from the EVMS's switched 12V instead, the logger starts with no clock: rows are only logged once home WiFi (at startup) or the phone page sets it.

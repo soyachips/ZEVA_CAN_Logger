@@ -90,11 +90,13 @@
   </div>
 
   <div class="banner" id="safeModeBanner" hidden>
-    <b>Safe mode.</b> The logger's last few startups failed, so it started without touching its storage — nothing is being logged. Install a firmware fix below, or erase all stored data (rides and charges not yet on Drive are lost) and restart.
+    <b>Safe mode.</b> The logger's last few startups failed, so it started without touching its storage — nothing is being logged. Install a firmware fix below (or over its rescue WiFi: join <b>ZEVA CAN</b>, open 10.1.1.1/update), or erase all stored data (rides and charges not yet on Drive are lost) and restart.
     <div class="row-buttons" style="margin-top:10px">
       <button id="eraseBtn" class="secondary">Erase stored data and restart</button>
     </div>
   </div>
+
+  <div class="banner" id="revertedBanner" hidden></div>
 
   <section class="card" id="statusCard" hidden>
     <h2>Status</h2>
@@ -158,6 +160,11 @@
       <div class="muted" id="fwProgressText"></div>
     </div>
     <p id="fwResult" hidden style="margin:10px 0 0"></p>
+    <p class="muted" style="margin:14px 0 6px">If Bluetooth updates ever stop working, start the logger's rescue WiFi, then join <b>ZEVA CAN</b> and open <b>10.1.1.1/update</b> to install over WiFi. It stays on until the logger restarts.</p>
+    <div class="row-buttons">
+      <button id="rescueBtn" class="secondary">Start rescue WiFi</button>
+    </div>
+    <p class="muted" id="rescueInfo" hidden style="margin:8px 0 0"></p>
   </section>
 
   <section class="card">
@@ -424,6 +431,13 @@ function showStatus(s) {
     $('sClock').textContent = 'Not set';
   }
   $('safeModeBanner').hidden = !s.safe;
+  // v14+: the logger went back to the previous firmware after a new one kept failing to start
+  $('revertedBanner').hidden = !s.revertedFrom;
+  if (s.revertedFrom) {
+    $('revertedBanner').innerHTML = `<b>Running the previous firmware.</b> v${s.revertedFrom} kept failing to start, so the logger went back to v${s.fw} by itself. Nothing is lost; install a fixed version when you have one.`;
+  }
+  $('rescueInfo').hidden = !s.rescue;
+  if (s.rescue) $('rescueInfo').textContent = 'Rescue WiFi is on: join ZEVA CAN, open 10.1.1.1/update.';
   $('sLog').textContent = s.safe ? 'Off (safe mode)'
     : s.log ? 'On (file open)'
     : s.time ? 'Ready (starts with the next row)' : 'Off until the clock is set';
@@ -1144,6 +1158,28 @@ async function eraseStorage() {
   $('eraseBtn').textContent = 'Erase stored data and restart';
 }
 
+// --- Rescue WiFi (firmware v14+) ---
+// Normal operation is Bluetooth-only; this starts the logger's access point
+// and WiFi update page until it restarts. Paired only.
+let rescueArmed = false;
+async function startRescueWifi() {
+  if (!rescueArmed) {
+    rescueArmed = true;
+    $('rescueBtn').textContent = 'Tap again to start rescue WiFi';
+    setTimeout(() => { rescueArmed = false; $('rescueBtn').textContent = 'Start rescue WiFi'; }, 5000);
+    return;
+  }
+  rescueArmed = false;
+  $('rescueBtn').textContent = 'Start rescue WiFi';
+  try {
+    await sendCommit('rescue wifi');
+    log('Rescue WiFi starting: join ZEVA CAN, open 10.1.1.1/update.');
+    setTimeout(() => readStatus(), 1500);
+  } catch (e) {
+    log(`Couldn't start rescue WiFi: ${errText(e)}`, true);
+  }
+}
+
 // --- Sleep test (firmware v13+) ---
 // Puts the logger into deep sleep now, e.g. to measure its sleep power on
 // the bench. It wakes on CAN traffic, or power-cycle it. Paired only.
@@ -1247,6 +1283,7 @@ $('testUrlBtn').addEventListener('click', testUploadUrl);
 $('fwFile').addEventListener('change', onFirmwareChosen);
 $('eraseBtn').addEventListener('click', eraseStorage);
 $('sleepBtn').addEventListener('click', sleepNow);
+$('rescueBtn').addEventListener('click', startRescueWifi);
 $('fwInstallBtn').addEventListener('click', installFirmware);
 
 $('uploadUrl').value = getUploadUrl();
