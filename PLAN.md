@@ -35,9 +35,9 @@ v11 ran fine and was confirmed, then hung at startup before WiFi or Bluetooth ca
 
 ## Google side
 - [x] Upload script (CAN Logger project) on Code.gs v4, `DRIVE_FOLDER_ID` set — **Test connection** shows v4 (31 Dec 2026)
-- [ ] Update the upload script to Code.gs v5 (paste, Deploy > Manage deployments > New version): "under load" and resistance scale with each ride's peak current. Not required to sync, but sessions uploaded before it keep the old fixed-threshold figures
+- [x] Upload script updated to Code.gs v5 — **Test connection** shows v5 (31 Dec 2026). Sessions uploaded before it keep the old fixed-threshold figures
 - [x] History project updated to the v15 `History.html` (temperature and Ah in the session list and detail) — deployed 31 Dec 2026
-- [ ] Paste the updated `History.html` (new "Under load" note and threshold guidance) and deploy a new version
+- [x] History project updated to the v16 `History.html` (new "Under load" note and threshold guidance) — deployed 31 Dec 2026
 - [x] History page project deployed "Only myself", title "ZEVA BMS Cell Health"
 - [x] Old `data.csv` imported (it held one ride: 14 Sep 2026)
 - [ ] Paste the latest `Code.gs` (fast `createDemoData`) if not done yet
