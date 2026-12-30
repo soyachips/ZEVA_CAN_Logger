@@ -58,6 +58,11 @@
   }
   #log { font: 11px/1.4 ui-monospace, Menlo, Consolas, monospace; color: var(--muted); max-height: 220px; overflow-y: auto; white-space: pre-wrap; }
   .err { color: var(--bad); }
+  .session { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .session:first-child { border-top: 0; }
+  .session .what { color: var(--text); font-size: 14px; }
+  .session .detail { color: var(--muted); font-size: 12px; }
+  .session button { min-height: 36px; padding: 6px 12px; font-size: 13px; }
 </style>
 </head>
 <body>
@@ -92,7 +97,7 @@
       <dt>Firmware</dt><dd id="sFw">–</dd>
       <dt>Logger clock</dt><dd id="sClock">–</dd>
       <dt>Logging</dt><dd id="sLog">–</dd>
-      <dt>Data file</dt><dd id="sFile">–</dd>
+      <dt>Stored on logger</dt><dd id="sFile">–</dd>
       <dt>Waiting to upload</dt><dd id="sPending">–</dd>
       <dt>Storage free</dt><dd id="sFs">–</dd>
       <dt>Memory free</dt><dd id="sHeap">–</dd>
@@ -104,22 +109,19 @@
     <h2>Data</h2>
     <div class="row-buttons">
       <button id="syncBtn">Sync to Drive</button>
-      <button id="copyFileBtn" class="secondary">Save a copy</button>
       <button id="stopBtn" class="secondary" hidden>Stop</button>
     </div>
-    <p class="muted" style="margin:10px 0 0">Sync uploads everything not yet on Drive, then the logger clears it. The phone needs internet (mobile data or home WiFi — not the ZEVA CAN WiFi).</p>
+    <label class="muted" style="display:flex; align-items:center; gap:8px; margin:10px 0 0">
+      <input type="checkbox" id="autoSync"> Sync automatically every 30 s while this page is open
+    </label>
+    <p class="muted" style="margin:8px 0 0">Each ride and charge is uploaded to its own file on Drive, then the logger clears it. The phone needs internet (mobile data or home WiFi — not the ZEVA CAN WiFi).</p>
     <div id="progressWrap" hidden>
       <progress id="progress" max="1" value="0"></progress>
       <div class="muted" id="progressText"></div>
     </div>
     <p id="resultText" hidden style="margin:10px 0 0"></p>
-    <div id="copyResult" hidden>
-      <pre id="copyPreview"></pre>
-      <div class="row-buttons" style="margin-top:10px">
-        <button id="saveBtn" class="secondary">Save / share CSV</button>
-        <button id="copyTextBtn" class="secondary">Copy as text</button>
-      </div>
-    </div>
+    <h2 style="margin-top:16px">On the logger</h2>
+    <div id="sessionList" class="muted">–</div>
   </section>
 
   <section class="card" id="liveCard" hidden>
@@ -190,7 +192,6 @@ let statusTimer = null;
 let lastStatus = null;
 let busy = false;            // a sync or copy is running
 let stream = null;           // the file stream in progress
-let copy = null;             // the last "Save a copy" result
 
 // --- Helpers ---
 function log(msg, isError) {
@@ -293,6 +294,12 @@ async function connect(quiet) {
         log(`Couldn't confirm the new firmware: ${errText(e)}`, true);
       }
     }
+    if (s && (parseInt(s.fw, 10) || 0) >= 11) {
+      await listSessions().catch(e => log(`Couldn't list sessions: ${errText(e)}`, true));
+    } else {
+      sessions = [];
+      $('sessionList').textContent = 'Needs logger firmware v11 or later.';
+    }
     return true;
   } catch (e) {
     if (e && e.name === 'NotFoundError') {
@@ -322,6 +329,7 @@ function onDisconnected() {
   statusTimer = null;
   gattQueue = Promise.resolve();
   if (stream) endStream(new Error('Disconnected from the logger.'));
+  streamQueue = Promise.resolve();
   setConn('off');
   log('Disconnected.');
 }
@@ -340,7 +348,7 @@ function setConn(state, label) {
   if (!on) $('staleGatt').hidden = true;
   $('statusCard').hidden = !on;
   $('liveCard').hidden = !on;
-  $('dataCard').hidden = !on && !copy;
+  $('dataCard').hidden = !on;
   $('fwCard').hidden = !(on && ch.ota) && !fwBusy;
   updateButtons();
 }
@@ -348,7 +356,7 @@ function setConn(state, label) {
 function updateButtons() {
   const on = isConnected();
   $('syncBtn').disabled = !on || busy || !ch.commit;
-  $('copyFileBtn').disabled = !on || busy;
+  showSessions(); // its Save buttons follow `busy`
   $('setTimeBtn').disabled = busy;
   $('stopBtn').hidden = !busy || fwBusy;
   $('fwInstallBtn').disabled = !on || busy || !fwImage || !ch.ota;
@@ -403,7 +411,11 @@ function showStatus(s) {
   }
   $('sLog').textContent = s.log ? 'On (file open)'
     : s.time ? 'Ready (starts with the next row)' : 'Off until the clock is set';
-  $('sFile').textContent = s.file ? fmtBytes(s.file) : 'Empty / none';
+  if (s.sess !== undefined) {
+    $('sFile').textContent = s.sess ? `${s.sess} ride/charge file${s.sess === 1 ? '' : 's'} · ${fmtBytes(s.file)}` : 'Nothing';
+  } else {
+    $('sFile').textContent = s.file ? fmtBytes(s.file) : 'Empty / none';
+  }
   const pending = Math.max(0, (s.file || 0) - (s.synced || 0));
   $('sPending').textContent = pending ? fmtBytes(pending) : 'Nothing';
   $('sFs').textContent = fmtBytes(s.fsFree);
@@ -464,19 +476,26 @@ function showLive(packV, packI, cells) {
   });
 }
 
-// --- File streaming ---
-// Asks the logger for /data.csv from `offset` and resolves with the bytes.
-// With `gen`, the logger refuses (aborts) if its file has been replaced since
-// that status was read, so offsets can never mix two different files.
-function streamFile(offset, gen, expectedEnd) {
-  return new Promise((resolve, reject) => {
+// --- Streaming over the Data characteristic ---
+// Sends `command` ("list", or "get <session> <offset>") and resolves with the
+// bytes the logger streams back. With a `label`, shows progress while it runs.
+// The logger runs one stream at a time and so does the page: streams queue
+// here, so e.g. a session-list refresh can never interleave with a sync's
+// file stream (their packets would mix).
+let streamQueue = Promise.resolve();
+function streamCommand(command, startOffset, expectedEnd, label) {
+  const run = () => new Promise((resolve, reject) => {
+    if (!isConnected()) { reject(new Error('Not connected to the logger.')); return; }
     stream = {
-      resolve, reject, chunks: [], start: offset, next: offset, gaps: 0,
-      expectedEnd: expectedEnd || 0, startedAt: performance.now(),
+      resolve, reject, chunks: [], start: startOffset || 0, next: startOffset || 0, gaps: 0,
+      expectedEnd: expectedEnd || 0, startedAt: performance.now(), label: label || null,
     };
-    showProgress('Reading from logger', 0, 0);
-    sendCommand(gen ? `get ${offset} ${gen}` : `get ${offset}`).catch(e => endStream(e));
+    if (label) showProgress(label, 0, 0);
+    sendCommand(command).catch(e => endStream(e));
   });
+  const p = streamQueue.then(run, run);
+  streamQueue = p.catch(() => {});
+  return p;
 }
 
 function endStream(error, endOffset) {
@@ -500,7 +519,7 @@ function onDataPacket(event) {
   if (b.length < 4) return;
   const offset = new DataView(b.buffer).getUint32(0, true);
   if (offset === STREAM_ABORTED) {
-    endStream(new Error('The logger stopped the transfer (its file changed, or a home sync started). Try again.'));
+    endStream(new Error('The logger stopped the transfer (that session may have just been cleared). Try again.'));
     return;
   }
   const payload = b.slice(4);
@@ -511,7 +530,7 @@ function onDataPacket(event) {
   }
   stream.chunks.push(payload);
   stream.next = offset + payload.length;
-  if (!stream.progressQueued) {
+  if (stream.label && !stream.progressQueued) {
     stream.progressQueued = true;
     requestAnimationFrame(() => {
       if (!stream) return;
@@ -519,7 +538,7 @@ function onDataPacket(event) {
       const done = stream.next - stream.start;
       const total = Math.max(stream.expectedEnd - stream.start, done);
       const secs = (performance.now() - stream.startedAt) / 1000;
-      showProgress('Reading from logger', done, total, secs > 0.5 ? done / secs : 0);
+      showProgress(stream.label, done, total, secs > 0.5 ? done / secs : 0);
     });
   }
 }
@@ -538,10 +557,11 @@ function showResult(text, kind) {
   $('resultText').textContent = text;
 }
 
-async function withBusy(task) {
+// `quiet`: an automatic sync, which leaves the last result showing
+async function withBusy(task, quiet) {
   busy = true;
   updateButtons();
-  $('resultText').hidden = true;
+  if (!quiet) $('resultText').hidden = true;
   // Keep the screen on during a long transfer, where supported. Not awaited:
   // some browsers leave the request pending, which must never block a sync.
   let wakeLock = null, released = false;
@@ -571,7 +591,6 @@ async function stopTask() {
 }
 let stopRequested = false;
 
-// --- Sync to Drive ---
 // Splits at row boundaries so a failed upload never leaves half a row on Drive.
 function splitAtLines(bytes, max) {
   const out = [];
@@ -588,124 +607,95 @@ function splitAtLines(bytes, max) {
   return out;
 }
 
-async function uploadChunk(baseUrl, bytes, isFileStart) {
-  const url = new URL(baseUrl);
-  url.searchParams.set('filename', 'data.csv');
-  url.searchParams.set('first', isFileStart ? 'true' : 'false');
-  let res, text;
-  try {
-    // text/plain keeps this a "simple" request: no CORS preflight, which
-    // Apps Script can't answer. Code.gs reads the body regardless of type.
-    res = await fetch(url.toString(), {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: new TextDecoder().decode(bytes),
-    });
-    text = await res.text();
-  } catch (e) {
-    throw new Error(`Couldn't reach Google (${errText(e)}). Is the phone online?`);
-  }
-  if (!text.includes('UPLOAD_SUCCESS')) {
-    throw new Error(`Drive upload failed: ${(text || `HTTP ${res.status}`).slice(0, 200)}`);
-  }
+// --- Sessions on the logger (firmware v11+) ---
+// Each ride and charge is its own file on the logger, named like
+// 20261230-084512-ride-3fa9. "list" returns "<id>,<size>,<synced>,<current>"
+// per line.
+let sessions = [];
+let savedCopy = null; // { id, bytes } read by "Save", waiting for "Share"
+
+const SESSION_ID_RE = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-(ride|charge|legacy)-([0-9a-f]+)$/;
+
+function describeSession(id) {
+  const m = SESSION_ID_RE.exec(id);
+  if (!m) return id;
+  if (m[7] === 'legacy') return 'Older data (from before sessions)';
+  const when = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
+  return `${m[7] === 'ride' ? 'Ride' : 'Charge'} · ${when.toLocaleString([], {
+    weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false,
+  })}`;
 }
 
-async function syncToDrive() {
-  const baseUrl = getUploadUrl();
-  if (!baseUrl) {
-    showResult('Add your Apps Script URL under "Drive upload" first.', 'warn');
-    $('uploadUrl').focus();
+// Same name the Drive script gives the session's file
+function sessionFileName(id) {
+  const m = SESSION_ID_RE.exec(id);
+  if (!m) return `${id}.csv`;
+  if (m[7] === 'legacy') return `legacy ${m[8]}.csv`;
+  return `${m[1]}-${m[2]}-${m[3]} ${m[4]}.${m[5]}.${m[6]} ${m[7]}.csv`;
+}
+
+async function listSessions() {
+  const r = await streamCommand('list', 0, 0, null);
+  sessions = new TextDecoder().decode(r.bytes).split('\n').filter(Boolean).map(line => {
+    const [id, size, synced, current] = line.split(',');
+    return { id, size: +size, synced: +synced, current: current === '1' };
+  }).sort((a, b) => (a.id < b.id ? -1 : 1));
+  showSessions();
+  return sessions;
+}
+
+function showSessions() {
+  const box = $('sessionList');
+  box.textContent = '';
+  if (!sessions.length) {
+    box.textContent = 'Nothing stored — everything is on Drive.';
     return;
   }
-  stopRequested = false;
-  await withBusy(async () => {
-    let uploaded = 0, confirmed = 0;
-    try {
-      // Pair before anything else — even when there's nothing to upload, so
-      // pairing gets set up (and can be checked) the first time Sync is
-      // tapped. If it's cancelled, nothing has gone to Drive that the logger
-      // wouldn't know about. iOS only asks for the passkey once.
-      showProgress('Pairing (enter the passkey if asked)', 0, 0);
-      try {
-        await sendCommit('pair');
-      } catch (e) {
-        throw new Error(`Pairing didn't complete (${errText(e)}). Nothing was uploaded. If you typed a wrong passkey, forget "ZEVA CAN" in iOS Settings > Bluetooth and try again.`);
-      }
-      log('Sync: paired link OK.');
-
-      const s = await readStatus(true);
-      if (!s.gen || s.file <= s.synced) {
-        showResult('Paired OK. Nothing new to upload.', 'good');
-        log('Sync: nothing new to upload.');
-        return;
-      }
-
-      log(`Sync: reading ${fmtBytes(s.file - s.synced)} from the logger.`);
-      const r = await streamFile(s.synced, s.gen, s.file);
-      if (r.bytes.length === 0) {
-        showResult('Nothing new to upload.', 'good');
-        return;
-      }
-
-      const chunks = splitAtLines(r.bytes, UPLOAD_CHUNK_BYTES);
-      let pos = r.start;
-      for (let i = 0; i < chunks.length; i++) {
-        if (stopRequested) throw new Error('Stopped.');
-        showProgress(`Uploading to Drive (${i + 1} of ${chunks.length})`, uploaded, r.bytes.length);
-        await uploadChunk(baseUrl, chunks[i], pos === 0);
-        uploaded += chunks[i].length;
-        pos += chunks[i].length;
-        try {
-          await sendCommit(`ack ${s.gen} ${pos}`);
-          confirmed = uploaded;
-        } catch (e) {
-          throw new Error(`Uploaded, but couldn't tell the logger (${errText(e)}). The last ${fmtBytes(chunks[i].length)} will be sent again next time, so expect some duplicate rows on Drive.`);
-        }
-      }
-      await sleep(500); // let the logger process the last confirmation
-      showResult(`Uploaded ${fmtBytes(uploaded)} to Drive and the logger confirmed it.`, 'good');
-      log(`Sync complete: ${fmtBytes(uploaded)}.`);
-    } catch (e) {
-      const partial = confirmed ? ` (${fmtBytes(confirmed)} was uploaded and confirmed before this)` : '';
-      showResult(`${errText(e)}${partial}`, 'bad');
-      log(`Sync failed: ${errText(e)}`, true);
-    }
-  });
+  for (const s of sessions) {
+    const row = document.createElement('div');
+    row.className = 'session';
+    const info = document.createElement('div');
+    const what = document.createElement('div');
+    what.className = 'what';
+    what.textContent = describeSession(s.id) + (s.current ? ' (in progress)' : '');
+    const detail = document.createElement('div');
+    detail.className = 'detail';
+    const pct = s.size ? Math.floor(Math.min(s.synced, s.size) / s.size * 100) : 100;
+    detail.textContent = `${fmtBytes(s.size)} · ${pct}% on Drive`;
+    info.append(what, detail);
+    const btn = document.createElement('button');
+    btn.className = 'secondary';
+    const ready = savedCopy && savedCopy.id === s.id;
+    btn.textContent = ready ? 'Share' : 'Save';
+    btn.disabled = busy;
+    btn.addEventListener('click', () => (ready ? shareCopy() : saveSession(s.id)));
+    row.append(info, btn);
+    box.appendChild(row);
+  }
 }
 
-// --- Save a copy (whole file, no upload) ---
-async function saveCopy() {
+// Reads a whole session to the phone; changes nothing on the logger. Sharing
+// is a second tap because iOS only opens the share sheet straight after one.
+async function saveSession(id) {
+  const s = sessions.find(x => x.id === id);
   stopRequested = false;
   await withBusy(async () => {
     try {
-      const s = await readStatus(true);
-      const r = await streamFile(0, 0, s.file);
-      copy = r.bytes;
-      const text = new TextDecoder().decode(copy);
-      const lines = text.split('\n').filter(l => l.trim());
-      const rows = Math.max(0, lines.length - (lines[0] && lines[0].startsWith('timestamp') ? 1 : 0));
-      if (!copy.length) {
-        showResult('The logger has no data file right now (nothing logged since the last sync).', 'good');
-        $('copyResult').hidden = true;
-        return;
-      }
-      showResult(`Copied ${fmtBytes(copy.length)} · ${rows} data row${rows === 1 ? '' : 's'}. This doesn't change anything on the logger.`, 'good');
-      $('copyPreview').textContent = lines.slice(0, 6).map(l => l.length > 160 ? l.slice(0, 160) + '…' : l).join('\n')
-        + (lines.length > 6 ? `\n… ${lines.length - 6} more line(s)` : '');
-      $('copyResult').hidden = false;
-      log(`Copy: ${fmtBytes(copy.length)}, ${rows} rows.`);
+      const r = await streamCommand(`get ${id} 0`, 0, s ? s.size : 0, `Reading ${describeSession(id)}`);
+      savedCopy = { id, bytes: r.bytes };
+      showResult(`Read ${fmtBytes(r.bytes.length)}. Tap Share to save it to Files or send it.`, 'good');
     } catch (e) {
       showResult(errText(e), 'bad');
-      log(`Copy failed: ${errText(e)}`, true);
+      log(`Save failed: ${errText(e)}`, true);
     }
   });
+  showSessions();
 }
 
 async function shareCopy() {
-  if (!copy) return;
-  const stamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
-  const name = `zeva-${stamp}.csv`;
-  const file = new File([copy], name, { type: 'text/csv' });
+  if (!savedCopy) return;
+  const name = sessionFileName(savedCopy.id);
+  const file = new File([savedCopy.bytes], name, { type: 'text/csv' });
   try {
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
       await navigator.share({ files: [file], title: name });
@@ -724,14 +714,151 @@ async function shareCopy() {
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
 
-async function copyText() {
-  if (!copy) return;
+// --- Drive (Apps Script) ---
+const SCRIPT_VERSION_NEEDED = 2;
+let scriptCheckedUrl = null;
+
+// An old Code.gs would append session data into data.csv, so check first
+async function checkScriptVersion(baseUrl) {
+  if (scriptCheckedUrl === baseUrl) return;
+  let text;
   try {
-    await navigator.clipboard.writeText(new TextDecoder().decode(copy));
-    log('CSV copied to the clipboard.');
+    text = await (await fetch(baseUrl)).text();
   } catch (e) {
-    log(`Copy failed: ${errText(e)}`, true);
+    throw new Error(`Couldn't reach Google (${errText(e)}). Is the phone online?`);
   }
+  const m = /^UPLOAD_READY v(\d+)/.exec(text);
+  if (!m || +m[1] < SCRIPT_VERSION_NEEDED) {
+    throw new Error('Your Apps Script needs the new Code.gs (one file per ride and charge) before syncing. Nothing was uploaded. See the README, "Google Apps Script upload endpoint".');
+  }
+  scriptCheckedUrl = baseUrl;
+}
+
+// Uploads bytes [offset, offset + length) of a session. Resolves with
+// { have } (how much of the session Drive now has), or { gap: true, have }
+// if Drive has less than `offset`.
+async function uploadSessionChunk(baseUrl, id, offset, bytes) {
+  const url = new URL(baseUrl);
+  url.searchParams.set('session', id);
+  url.searchParams.set('offset', String(offset));
+  let res, text;
+  try {
+    // text/plain keeps this a "simple" request: no CORS preflight, which
+    // Apps Script can't answer. Code.gs reads the body regardless of type.
+    res = await fetch(url.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: new TextDecoder().decode(bytes),
+    });
+    text = await res.text();
+  } catch (e) {
+    throw new Error(`Couldn't reach Google (${errText(e)}). Is the phone online?`);
+  }
+  let m = /UPLOAD_SUCCESS have=(\d+)/.exec(text);
+  if (m) return { have: +m[1] };
+  m = /gap have=(\d+)/.exec(text);
+  if (m) return { gap: true, have: +m[1] };
+  throw new Error(`Drive upload failed: ${(text || `HTTP ${res.status}`).slice(0, 200)}`);
+}
+
+// --- Sync to Drive ---
+const AUTO_SYNC_MS = 30000;
+const AUTO_SYNC_KEY = 'zevaAutoSync';
+let lastSyncAt = 0;
+
+// `auto`: started by the timer while the page is open; stays quiet unless
+// something goes wrong or there was something to upload.
+async function syncToDrive(auto) {
+  const baseUrl = getUploadUrl();
+  if (!baseUrl) {
+    if (!auto) {
+      showResult('Add your Apps Script URL under "Drive upload" first.', 'warn');
+      $('uploadUrl').focus();
+    }
+    return;
+  }
+  if (!lastStatus || (parseInt(lastStatus.fw, 10) || 0) < 11) {
+    if (!auto) showResult('Syncing needs logger firmware v11 or later.', 'warn');
+    return;
+  }
+  stopRequested = false;
+  lastSyncAt = Date.now();
+  await withBusy(async () => {
+    let uploaded = 0;
+    try {
+      // Pair before anything else — if it's cancelled, nothing has gone to
+      // Drive. iOS only asks for the passkey once.
+      if (!auto) showProgress('Pairing (enter the passkey if asked)', 0, 0);
+      try {
+        await sendCommit('pair');
+      } catch (e) {
+        throw new Error(`Pairing didn't complete (${errText(e)}). Nothing was uploaded. If you typed a wrong passkey, forget "ZEVA CAN" in iOS Settings > Bluetooth and try again.`);
+      }
+      await checkScriptVersion(baseUrl);
+
+      const pending = (await listSessions()).filter(s => s.synced < s.size);
+      if (!pending.length) {
+        if (!auto) showResult('Paired OK. Nothing new to upload.', 'good');
+        return;
+      }
+      const total = pending.reduce((n, s) => n + s.size - s.synced, 0);
+      for (const s of pending) {
+        if (stopRequested) throw new Error('Stopped.');
+        uploaded += await syncSession(baseUrl, s, uploaded, total);
+      }
+      const when = auto ? ` (auto-sync, ${new Date().toLocaleTimeString([], { hour12: false })})` : '';
+      showResult(`Uploaded ${fmtBytes(uploaded)} to Drive and the logger confirmed it${when}.`, 'good');
+      log(`Sync complete: ${fmtBytes(uploaded)}${auto ? ' (auto)' : ''}.`);
+    } catch (e) {
+      const partial = uploaded ? ` (${fmtBytes(uploaded)} was uploaded and confirmed before this)` : '';
+      showResult(`${errText(e)}${partial}`, 'bad');
+      log(`Sync failed: ${errText(e)}`, true);
+    }
+    // Refresh the list while still busy, so nothing else starts a stream meanwhile
+    if (isConnected()) await listSessions().catch(() => {});
+  }, auto);
+}
+
+// Uploads the rest of one session and confirms each piece to the logger.
+// Drive skips anything it already has, so a piece resent after a dropped
+// connection never duplicates rows. Returns the bytes uploaded.
+async function syncSession(baseUrl, s, doneSoFar, total) {
+  let from = s.synced, uploaded = 0, resentFromDrive = false;
+  for (;;) {
+    const r = await streamCommand(`get ${s.id} ${from}`, from, s.size, `Reading ${describeSession(s.id)}`);
+    if (!r.bytes.length) return uploaded;
+    const chunks = splitAtLines(r.bytes, UPLOAD_CHUNK_BYTES);
+    let pos = r.start, restartAt = null;
+    for (const chunk of chunks) {
+      if (stopRequested) throw new Error('Stopped.');
+      showProgress(`Uploading ${describeSession(s.id)}`, doneSoFar + uploaded, total);
+      const res = await uploadSessionChunk(baseUrl, s.id, pos, chunk);
+      if (res.gap) {
+        // Drive has less of this session than the logger thought (say the
+        // file was deleted on Drive): send it again from where Drive is
+        if (resentFromDrive) throw new Error(`Drive and the logger disagree about ${describeSession(s.id)} (Drive has ${res.have} bytes).`);
+        resentFromDrive = true;
+        restartAt = res.have;
+        break;
+      }
+      pos += chunk.length;
+      uploaded += chunk.length;
+      try {
+        await sendCommit(`ack ${s.id} ${pos}`);
+      } catch (e) {
+        throw new Error(`Uploaded, but couldn't tell the logger (${errText(e)}). It'll be checked again next time; Drive skips anything it already has.`);
+      }
+    }
+    if (restartAt === null) return uploaded;
+    from = restartAt;
+  }
+}
+
+function autoSyncTick() {
+  if (!$('autoSync').checked || busy || !isConnected() || !getUploadUrl()) return;
+  if (!lastStatus || (parseInt(lastStatus.fw, 10) || 0) < 11) return;
+  if (Date.now() - lastSyncAt < AUTO_SYNC_MS) return;
+  syncToDrive(true);
 }
 
 // --- Firmware update over Bluetooth ---
@@ -996,9 +1123,9 @@ function saveUploadUrl() {
   return true;
 }
 
-// A GET reaches doGet -> doPost, which fails harmlessly with no body (it
-// throws before touching Drive) — but getting any reply back proves the URL
-// works and the browser lets the page read Google's response.
+// A GET proves the URL works and the browser can read Google's reply. The
+// current Code.gs answers "UPLOAD_READY v<n>"; an older one (whose GET falls
+// through to a failed upload, harmlessly) answers "UPLOAD_FAILED: ...".
 async function testUploadUrl() {
   if (!saveUploadUrl()) return;
   const v = getUploadUrl();
@@ -1008,10 +1135,16 @@ async function testUploadUrl() {
   try {
     const res = await fetch(v);
     const text = await res.text();
-    if (text.startsWith('UPLOAD_')) {
-      $('urlStatus').textContent = 'Reached your Apps Script — uploads should work.';
+    const m = /^UPLOAD_READY v(\d+)/.exec(text);
+    if (m && +m[1] >= SCRIPT_VERSION_NEEDED) {
+      $('urlStatus').textContent = `Reached your Apps Script (v${m[1]}) — uploads should work.`;
       $('urlStatus').className = 'muted good';
+      scriptCheckedUrl = v;
       log('Upload URL test: OK.');
+    } else if (text.startsWith('UPLOAD_')) {
+      $('urlStatus').textContent = 'Reached your Apps Script, but it\'s the old version. Paste in the new Code.gs and deploy a new version (see the README) before syncing.';
+      $('urlStatus').className = 'muted warn';
+      scriptCheckedUrl = null;
     } else {
       $('urlStatus').textContent = `Got a reply, but not from the upload script: ${text.slice(0, 120)}`;
       $('urlStatus').className = 'muted warn';
@@ -1027,11 +1160,13 @@ async function testUploadUrl() {
 $('connectBtn').addEventListener('click', connect);
 $('disconnectBtn').addEventListener('click', disconnect);
 $('setTimeBtn').addEventListener('click', () => setClock().then(() => readStatus()).catch(e => log(`Set clock failed: ${errText(e)}`, true)));
-$('syncBtn').addEventListener('click', syncToDrive);
-$('copyFileBtn').addEventListener('click', saveCopy);
+$('syncBtn').addEventListener('click', () => syncToDrive(false));
 $('stopBtn').addEventListener('click', stopTask);
-$('saveBtn').addEventListener('click', shareCopy);
-$('copyTextBtn').addEventListener('click', copyText);
+try { $('autoSync').checked = localStorage.getItem(AUTO_SYNC_KEY) !== 'off'; } catch (e) { $('autoSync').checked = true; }
+$('autoSync').addEventListener('change', () => {
+  try { localStorage.setItem(AUTO_SYNC_KEY, $('autoSync').checked ? 'on' : 'off'); } catch (e) { /* storage blocked */ }
+});
+setInterval(autoSyncTick, 5000);
 $('saveUrlBtn').addEventListener('click', saveUploadUrl);
 $('testUrlBtn').addEventListener('click', testUploadUrl);
 $('fwFile').addEventListener('change', onFirmwareChosen);

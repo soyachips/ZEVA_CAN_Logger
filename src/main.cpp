@@ -21,7 +21,7 @@
 // --- FIRMWARE VERSION ---
 // Bump on every OTA so the dashboard shows which image is actually running.
 // The build timestamp distinguishes rebuilds even if the version isn't bumped.
-static const char *FW_VERSION = "10";
+static const char *FW_VERSION = "11";
 static const char *FW_BUILD = __DATE__ " " __TIME__;
 
 // --- NETWORK CREDENTIAL MANAGEMENT ---
@@ -44,10 +44,6 @@ static const uint32_t NTP_SYNC_TIMEOUT_MS = 4000; // 1000ms was too short for a 
 // before NTP and other network traffic starts.
 static const uint32_t WIFI_SETTLE_DELAY_MS = 500;
 
-// --- PROXIMITY ENGINE TRACKING VARIABLES ---
-static uint32_t zeroCurrentStartTime = 0;
-static bool trackingZeroCurrent = false;
-static bool hasScannedThisIdleSession = false;
 
 const char index_html[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
@@ -388,22 +384,32 @@ static void appendCellVoltageValue(char *buffer, size_t size, int &len, uint16_t
 
 // Logs live in a LittleFS partition on the module's internal flash (see
 // partitions.csv) — this board has no SD card.
-static File logFile;
-// A single generic data file rather than one per day: the backend now
-// appends every sync onto one persistent Drive file regardless of when the
-// data came from, so there's no need to distinguish local files by date —
-// the local file only ever holds whatever hasn't been synced yet, and gets
-// deleted once a sync fully succeeds (see the idle-sync block in loop()).
-static const char *DATA_FILE_PATH = "/data.csv";
-// Persists how many bytes of DATA_FILE_PATH have already been successfully
-// synced. A backlog (long ride, or several unsynced short ones) can exceed
-// what fits in RAM at once, so a sync only has to read/upload as much as
-// currently fits, then record how far it got here — the next idle period
-// picks up from this offset instead of needing the whole file to fit in one
-// pass. Only ever reset (deleted) once the file is fully drained, or when a
-// brand-new data file is created (see openDataFile()) since a stale offset
-// from a previous file's lifetime can't apply to a new one.
-static const char *SYNC_OFFSET_PATH = "/data.offset";
+//
+// --- SESSION FILES ---
+// Each ride and each charge is its own CSV in SESSION_DIR, named by when it
+// started and what it is, e.g. /sessions/20261230-084512-ride-3fa9.csv (the
+// last part is random, so two sessions can never share a name). Each has its
+// own header row and its own sync offset in a sidecar <id>.off file: how many
+// bytes the phone has confirmed are safely on Drive. A finished session is
+// deleted once all of it is confirmed; the current one keeps growing.
+//
+// A new session starts when logging switches between riding and charging,
+// at the first row after power-up, when the cell count changes, or after
+// SESSION_GAP_MS without a row.
+enum LogMode { LOG_OFF, LOG_RIDING, LOG_CHARGING };
+static const char *SESSION_DIR = "/sessions";
+static const uint32_t SESSION_GAP_MS = 10UL * 60 * 1000;
+static const size_t SESSION_ID_MAX = 40;
+static File logFile;                              // the current session's file, open for append
+static char currentSessionId[SESSION_ID_MAX] = ""; // "" = no session open
+static LogMode currentSessionMode = LOG_OFF;
+static int currentSessionCells = -1;
+static uint32_t lastFlashRowMs = 0;
+// Files written by firmware before v11: one /data.csv plus its sync offset
+// and ID. Moved into a session at boot (see migrateLegacyDataFile()).
+static const char *LEGACY_DATA_PATH = "/data.csv";
+static const char *LEGACY_OFFSET_PATH = "/data.offset";
+static const char *LEGACY_GEN_PATH = "/data.gen";
 static bool fsMounted = false;
 // Free space kept in reserve: LittleFS needs a few spare blocks for its own
 // copy-on-write metadata, and running it completely full risks failed writes
@@ -609,10 +615,35 @@ static void otaSafetyLoop() {
 }
 
 static void writeLogHeader(File &file, int totalCellCount);
+static void bleAbortTransferIfSession(const char *id); // BLE section below
 
-static size_t readSyncOffset() {
-	if (!LittleFS.exists(SYNC_OFFSET_PATH)) return 0; // avoids a noisy vfs_api.cpp error for the common no-offset-yet case
-	File f = LittleFS.open(SYNC_OFFSET_PATH, FILE_READ);
+static void sessionCsvPath(const char *id, char *out, size_t size) { snprintf(out, size, "%s/%s.csv", SESSION_DIR, id); }
+static void sessionOffsetPath(const char *id, char *out, size_t size) { snprintf(out, size, "%s/%s.off", SESSION_DIR, id); }
+
+// Session IDs only ever contain digits, lowercase letters and '-', so they
+// can't escape SESSION_DIR or break the text commands they travel in.
+static bool isValidSessionId(const char *id) {
+	size_t len = strlen(id);
+	if (len < 8 || len >= SESSION_ID_MAX) return false;
+	for (size_t i = 0; i < len; ++i) {
+		char c = id[i];
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == '-')) return false;
+	}
+	return true;
+}
+
+static bool sessionExists(const char *id) {
+	char path[64];
+	sessionCsvPath(id, path, sizeof(path));
+	return LittleFS.exists(path);
+}
+
+// Bytes of the session the phone has confirmed are on Drive (0 if none yet)
+static size_t readSessionOffset(const char *id) {
+	char path[64];
+	sessionOffsetPath(id, path, sizeof(path));
+	if (!LittleFS.exists(path)) return 0;
+	File f = LittleFS.open(path, FILE_READ);
 	if (!f) return 0;
 	char buf[16] = {0};
 	size_t n = f.read((uint8_t *)buf, sizeof(buf) - 1);
@@ -622,92 +653,189 @@ static size_t readSyncOffset() {
 	return val > 0 ? (size_t)val : 0;
 }
 
-// Removes and recreates the offset file rather than overwriting in place —
-// FILE_WRITE doesn't truncate, so a shorter new value (e.g. "512" replacing
-// "268729") would otherwise leave trailing digits from the old one behind.
-static void writeSyncOffset(size_t offset) {
-	if (LittleFS.exists(SYNC_OFFSET_PATH)) LittleFS.remove(SYNC_OFFSET_PATH);
-	File f = LittleFS.open(SYNC_OFFSET_PATH, FILE_WRITE);
+// Written to a temporary file and renamed into place, so a power cut can
+// never leave the offset missing or half-written (which would re-send the
+// whole session to Drive).
+static void writeSessionOffset(const char *id, size_t offset) {
+	char path[64], tmp[64];
+	sessionOffsetPath(id, path, sizeof(path));
+	snprintf(tmp, sizeof(tmp), "%s/%s.tmp", SESSION_DIR, id);
+	File f = LittleFS.open(tmp, FILE_WRITE);
 	if (!f) return;
 	f.print(offset);
 	f.close();
-}
-
-static void clearSyncOffset() {
-	if (LittleFS.exists(SYNC_OFFSET_PATH)) LittleFS.remove(SYNC_OFFSET_PATH);
-}
-
-// --- Data file generation ---
-// A random ID given to each /data.csv when it's created, so a phone that
-// streamed one file can't later confirm (or resume) offsets against a
-// different file that replaced it — e.g. after a home sync deleted it and
-// logging started a new one. 0 means "no data file".
-static const char *DATA_GEN_PATH = "/data.gen";
-static uint32_t dataFileGen = 0;
-
-static void newDataFileGen() {
-	dataFileGen = esp_random() | 1; // never 0
-	if (LittleFS.exists(DATA_GEN_PATH)) LittleFS.remove(DATA_GEN_PATH);
-	File f = LittleFS.open(DATA_GEN_PATH, FILE_WRITE);
-	if (!f) return;
-	f.print(dataFileGen);
-	f.close();
-}
-
-static void clearDataFileGen() {
-	dataFileGen = 0;
-	if (LittleFS.exists(DATA_GEN_PATH)) LittleFS.remove(DATA_GEN_PATH);
-}
-
-// At boot: pick up the existing file's ID, give one to a file left by older
-// firmware that didn't have IDs, or clear a stale one.
-static void loadDataFileGen() {
-	if (!LittleFS.exists(DATA_FILE_PATH)) {
-		clearDataFileGen();
-		return;
+	if (!LittleFS.rename(tmp, path)) {
+		// Some filesystems refuse to rename over an existing file
+		LittleFS.remove(path);
+		LittleFS.rename(tmp, path);
 	}
-	if (LittleFS.exists(DATA_GEN_PATH)) {
-		File f = LittleFS.open(DATA_GEN_PATH, FILE_READ);
-		if (f) {
-			char buf[16] = {0};
-			size_t n = f.read((uint8_t *)buf, sizeof(buf) - 1);
-			f.close();
-			buf[n] = '\0';
-			dataFileGen = strtoul(buf, nullptr, 10);
-			if (dataFileGen != 0) return;
-		}
-	}
-	newDataFileGen();
 }
 
-static void bleAbortTransfer(); // BLE section below
-
-// Deletes the data file once everything in it is safely on Drive, along with
-// its sync offset and ID. The next row logged starts a fresh file.
-static void removeDataFile() {
-	bleAbortTransfer();
-	if (logFile) logFile.close();
-	LittleFS.remove(DATA_FILE_PATH);
-	clearSyncOffset();
-	clearDataFileGen();
-}
-
-// Current size of /data.csv, including every row logged so far.
-static size_t dataFileSize() {
-	if (logFile) {
+static size_t sessionFileSize(const char *id) {
+	if (logFile && strcmp(id, currentSessionId) == 0) {
 		logFile.flush();
 		return logFile.size();
 	}
-	if (!fsMounted || !LittleFS.exists(DATA_FILE_PATH)) return 0;
-	File f = LittleFS.open(DATA_FILE_PATH, FILE_READ);
+	char path[64];
+	sessionCsvPath(id, path, sizeof(path));
+	File f = LittleFS.open(path, FILE_READ);
 	if (!f) return 0;
 	size_t size = f.size();
 	f.close();
 	return size;
 }
 
+static void removeSession(const char *id) {
+	bleAbortTransferIfSession(id);
+	char path[64];
+	sessionCsvPath(id, path, sizeof(path));
+	LittleFS.remove(path);
+	sessionOffsetPath(id, path, sizeof(path));
+	if (LittleFS.exists(path)) LittleFS.remove(path);
+}
+
+// Closes the current session; deletes it if the phone already confirmed all of it.
+static void closeCurrentSession() {
+	if (currentSessionId[0] == '\0') return;
+	if (logFile) {
+		logFile.flush();
+		logFile.close();
+	}
+	char id[SESSION_ID_MAX];
+	strlcpy(id, currentSessionId, sizeof(id));
+	currentSessionId[0] = '\0';
+	currentSessionCells = -1;
+	size_t size = sessionFileSize(id);
+	if (size > 0 && readSessionOffset(id) >= size) {
+		removeSession(id);
+		DebugLog.printf("[Sessions] %s closed; already fully synced, so deleted.\n", id);
+	} else {
+		DebugLog.printf("[Sessions] %s closed (%u bytes).\n", id, (unsigned)size);
+	}
+}
+
+// Starts a session for `mode` with a header for `cellCount` cells. Only
+// called once the clock is set, so the name always carries a real time.
+static bool startNewSession(LogMode mode, int cellCount) {
+	closeCurrentSession();
+	LittleFS.mkdir(SESSION_DIR); // no-op if it already exists
+
+	time_t now = time(nullptr);
+	struct tm t;
+	localtime_r(&now, &t);
+	char stamp[20];
+	strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &t);
+	char id[SESSION_ID_MAX];
+	snprintf(id, sizeof(id), "%s-%s-%04x", stamp, mode == LOG_CHARGING ? "charge" : "ride",
+		(unsigned)(esp_random() & 0xFFFF));
+
+	char path[64];
+	sessionCsvPath(id, path, sizeof(path));
+	logFile = LittleFS.open(path, FILE_APPEND);
+	if (!logFile) {
+		DebugLog.printf("[Sessions] Couldn't create %s.\n", path);
+		return false;
+	}
+	writeLogHeader(logFile, cellCount);
+	logFile.flush();
+	strlcpy(currentSessionId, id, sizeof(currentSessionId));
+	currentSessionMode = mode;
+	currentSessionCells = cellCount;
+	DebugLog.printf("[Sessions] Started %s.\n", id);
+	return true;
+}
+
+// Calls fn(id, size, synced) for every session file. Not in any particular order.
+template <typename Fn>
+static void forEachSession(Fn fn) {
+	File dir = LittleFS.open(SESSION_DIR);
+	if (!dir || !dir.isDirectory()) return;
+	for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+		const char *name = f.name();
+		const char *slash = strrchr(name, '/'); // older cores return the full path
+		if (slash) name = slash + 1;
+		size_t len = strlen(name);
+		if (len > 4 && strcmp(name + len - 4, ".csv") == 0 && len - 4 < SESSION_ID_MAX) {
+			char id[SESSION_ID_MAX];
+			memcpy(id, name, len - 4);
+			id[len - 4] = '\0';
+			size_t size = f.size();
+			f.close();
+			if (strcmp(id, currentSessionId) == 0) size = sessionFileSize(id);
+			fn(id, size, readSessionOffset(id));
+		} else {
+			f.close();
+		}
+	}
+}
+
+// At boot: move a /data.csv left by firmware before v11 into a session,
+// carrying over how much of it was already synced, so nothing is lost or
+// re-sent. Its ID sorts before every dated session.
+static void migrateLegacyDataFile() {
+	if (!LittleFS.exists(LEGACY_DATA_PATH)) return;
+	LittleFS.mkdir(SESSION_DIR);
+	size_t synced = 0;
+	if (LittleFS.exists(LEGACY_OFFSET_PATH)) {
+		File f = LittleFS.open(LEGACY_OFFSET_PATH, FILE_READ);
+		if (f) {
+			char buf[16] = {0};
+			size_t n = f.read((uint8_t *)buf, sizeof(buf) - 1);
+			f.close();
+			buf[n] = '\0';
+			long v = atol(buf);
+			synced = v > 0 ? (size_t)v : 0;
+		}
+	}
+	char id[SESSION_ID_MAX];
+	snprintf(id, sizeof(id), "00000000-000000-legacy-%04x", (unsigned)(esp_random() & 0xFFFF));
+	char path[64];
+	sessionCsvPath(id, path, sizeof(path));
+	if (!LittleFS.rename(LEGACY_DATA_PATH, path)) {
+		DebugLog.println("[Sessions] Couldn't migrate the old data file; leaving it in place.");
+		return;
+	}
+	if (synced) writeSessionOffset(id, synced);
+	if (LittleFS.exists(LEGACY_OFFSET_PATH)) LittleFS.remove(LEGACY_OFFSET_PATH);
+	if (LittleFS.exists(LEGACY_GEN_PATH)) LittleFS.remove(LEGACY_GEN_PATH);
+	DebugLog.printf("[Sessions] Moved the old data file into session %s (%u bytes already synced).\n", id, (unsigned)synced);
+}
+
+// At boot: delete sessions that are already fully synced, plus stray sidecar
+// files whose session is gone.
+static void cleanUpSessions() {
+	char done[16][SESSION_ID_MAX];
+	int doneCount = 0;
+	forEachSession([&](const char *id, size_t size, size_t synced) {
+		if (size > 0 && synced >= size && doneCount < 16) strlcpy(done[doneCount++], id, SESSION_ID_MAX);
+	});
+	for (int i = 0; i < doneCount; ++i) removeSession(done[i]);
+
+	File dir = LittleFS.open(SESSION_DIR);
+	if (!dir || !dir.isDirectory()) return;
+	char stray[16][64];
+	int strayCount = 0;
+	for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+		const char *name = f.name();
+		const char *slash = strrchr(name, '/');
+		if (slash) name = slash + 1;
+		size_t len = strlen(name);
+		f.close();
+		if (len < 5 || len - 4 >= SESSION_ID_MAX || strayCount >= 16) continue;
+		const char *ext = name + len - 4;
+		if (strcmp(ext, ".off") != 0 && strcmp(ext, ".tmp") != 0) continue;
+		char id[SESSION_ID_MAX];
+		memcpy(id, name, len - 4);
+		id[len - 4] = '\0';
+		if (strcmp(ext, ".tmp") == 0 || !sessionExists(id)) {
+			snprintf(stray[strayCount++], 64, "%s/%s", SESSION_DIR, name);
+		}
+	}
+	for (int i = 0; i < strayCount; ++i) LittleFS.remove(stray[i]);
+}
+
 // True if there's room for another row. When storage fills up, logging simply
-// pauses (rows still go to Serial) until a home sync clears the data file.
+// pauses (rows still go to Serial) until a sync clears finished sessions.
 static bool storageHasRoom() {
 	static bool checkedOnce = false;
 	static uint32_t lastCheckMs = 0;
@@ -729,57 +857,6 @@ static bool storageHasRoom() {
 	return hasRoom;
 }
 
-// True for the rest of this boot after setup() eagerly creates a brand-new
-// /data.csv with a placeholder-width header (MAX_TOTAL_CELL_COUNT, so the
-// file exists immediately for bench testing without real CAN data) — cleared
-// once the first real CAN row rewrites that header to the true cell count
-// (see trimDataFileHeaderIfNeeded()). Never set when resuming an existing
-// file, since its header (from whenever it was first created) is already
-// meaningful and shouldn't be touched again.
-static bool dataFileNeedsHeaderTrim = false;
-
-// totalCellCount only matters if this call ends up creating a brand-new
-// file — it becomes the header's cell1..cellN width.
-static bool openDataFile(int totalCellCount) {
-	if (!fsMounted) return false;
-	if (logFile) return true; // already open
-
-	bool isNewFile = !LittleFS.exists(DATA_FILE_PATH);
-
-	logFile = LittleFS.open(DATA_FILE_PATH, FILE_APPEND);
-	if (!logFile) {
-		return false;
-	}
-
-	if (isNewFile) {
-		writeLogHeader(logFile, totalCellCount);
-		clearSyncOffset(); // a leftover offset can't apply to this new file
-		newDataFileGen();
-	}
-	return true;
-}
-
-// Called once the real cell count is known (the first CAN row of this
-// boot). If setup() created /data.csv fresh with the MAX_TOTAL_CELL_COUNT
-// placeholder header, that file so far contains nothing but that one header
-// line (data rows only start once real CAN current is flowing) — safe to
-// discard and recreate with the header it should have had all along.
-static void trimDataFileHeaderIfNeeded(int totalCellCount) {
-	if (!dataFileNeedsHeaderTrim) return;
-	dataFileNeedsHeaderTrim = false;
-	bleAbortTransfer(); // the file is about to be deleted and recreated
-	if (logFile) logFile.close();
-	LittleFS.remove(DATA_FILE_PATH);
-	logFile = LittleFS.open(DATA_FILE_PATH, FILE_APPEND);
-	if (logFile) {
-		writeLogHeader(logFile, totalCellCount);
-		newDataFileGen(); // different contents, so offsets into the old one no longer apply
-	}
-	// If this reopen failed for some reason, logFile is left invalid and the
-	// normal openDataFile() call right after this naturally recreates the
-	// file (correctly, since it no longer exists) instead of getting stuck.
-}
-
 static uint8_t countUsedModuleCells(const BmsModuleState &state) {
 	const uint16_t threshold = 1000; // assume unused cells are near 0
 	uint8_t count = 0;
@@ -792,8 +869,7 @@ static uint8_t countUsedModuleCells(const BmsModuleState &state) {
 	return count;
 }
 
-// Placeholder header width used only for the eager boot-time file creation
-// (see setup()) — trimmed down to the real cell count on the first CAN row.
+// Most cells the pack can report (16 modules x 12 cells)
 static const int MAX_TOTAL_CELL_COUNT = MAX_BMS_MODULES * 12;
 
 static uint8_t getModuleCellCount(uint8_t moduleId) {
@@ -861,8 +937,6 @@ static long lastRowPackITenths = 0;
 static int lastRowCellCount = -1;
 static uint16_t lastRowCells[MAX_TOTAL_CELL_COUNT];
 
-enum LogMode { LOG_OFF, LOG_RIDING, LOG_CHARGING };
-
 static LogMode currentLogMode() {
 	uint8_t s = evmsStatus();
 	if (s == EVMS_CHARGING) return LOG_CHARGING;
@@ -903,7 +977,7 @@ static bool packChangedSinceLastRow(const uint16_t *cells, int cellCount) {
 // Writes one row of the latest values: to Serial always, and to flash once
 // the clock is set. Timestamps carry milliseconds, since riding rows can be
 // as close as 250 ms apart.
-static void writePackRow(const uint16_t *cells, int cellCount) {
+static void writePackRow(LogMode mode, const uint16_t *cells, int cellCount) {
 	struct timeval tv;
 	gettimeofday(&tv, nullptr);
 	time_t rawTime = tv.tv_sec;
@@ -924,14 +998,17 @@ static void writePackRow(const uint16_t *cells, int cellCount) {
 	// Always output to the Serial Terminal for instant debugging
 	Serial.println(buffer);
 
-	// Only write to flash once the clock is set (timestamps are wall-clock based)
+	// Only write to flash once the clock is set (timestamps are wall-clock
+	// based, and session names carry the start time)
 	if (fsMounted && timeSynced && storageHasRoom()) {
-		trimDataFileHeaderIfNeeded(cellCount);
-		if (openDataFile(cellCount)) {
+		bool newSession = currentSessionId[0] == '\0' || !logFile
+			|| mode != currentSessionMode
+			|| cellCount != currentSessionCells
+			|| millis() - lastFlashRowMs > SESSION_GAP_MS;
+		if (!newSession || startNewSession(mode, cellCount)) {
 			logFile.println(buffer);
 			logFile.flush(); // Safely saves data to the flash sector
-		} else {
-			DebugLog.println("Failed to open data file.");
+			lastFlashRowMs = millis();
 		}
 	}
 
@@ -960,7 +1037,7 @@ static void logScheduler() {
 		if (haveLastRow && sinceLastRow < RIDE_MIN_INTERVAL_MS) return;
 		due = !haveLastRow || sinceLastRow >= RIDE_HEARTBEAT_MS || packChangedSinceLastRow(cells, cellCount);
 	}
-	if (due) writePackRow(cells, cellCount);
+	if (due) writePackRow(mode, cells, cellCount);
 }
 
 bool setupCAN() {
@@ -1005,27 +1082,6 @@ static bool syncTimeFromNTP() {
 	return false;
 }
 
-// Opens (or resumes appending to) the data file once the clock is known —
-// at boot after NTP, or later when the phone sets the time over BLE. A
-// brand-new file gets a placeholder-width header so it exists immediately
-// (useful for bench testing without real CAN data); the header gets trimmed
-// to the real cell count on the first CAN row actually logged (see
-// trimDataFileHeaderIfNeeded()) — only when this call is the one creating
-// the file fresh, not when resuming an existing one that already has a
-// meaningful header.
-static void enableDataLogging() {
-	if (!fsMounted) return;
-	bool wasNewFile = !LittleFS.exists(DATA_FILE_PATH);
-	if (openDataFile(MAX_TOTAL_CELL_COUNT)) {
-		if (wasNewFile) {
-			dataFileNeedsHeaderTrim = true;
-		}
-		DebugLog.printf("Logging enabled: %s\n", DATA_FILE_PATH);
-		logFile.flush();
-	} else {
-		DebugLog.println("Failed to open data file for writing.");
-	}
-}
 
 // --- BLE INTERFACE (phase 1) ---
 // Lets a phone page (Web Bluetooth, e.g. the Bluefy browser on iPhone) talk
@@ -1241,14 +1297,19 @@ static bool bleNotify(NimBLECharacteristic *chr, const uint8_t *buf, uint16_t le
 static void putLE16(uint8_t *p, uint16_t v) { p[0] = v & 0xFF; p[1] = v >> 8; }
 static void putLE32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = (v >> (8 * i)) & 0xFF; }
 
-// --- File stream state (loop() only) ---
+// --- Stream state (loop() only) ---
+// A stream sends either a session file ("get") or the session list ("list",
+// built as text in RAM) over the Data characteristic, with the same framing.
 static struct {
 	bool active;
-	bool abortPending; // tell the phone a stream it asked for was cut short
-	File file;
-	size_t next;       // next file offset to send
-	size_t end;        // file size when the stream started
-	uint8_t buf[2048]; // read-ahead, so each packet isn't its own flash read
+	bool abortPending;   // tell the phone a stream it asked for was cut short
+	File file;           // set for a session stream
+	char sessionId[SESSION_ID_MAX];
+	String text;         // set for a list stream
+	bool fromText;
+	size_t next;         // next offset to send
+	size_t end;          // size when the stream started
+	uint8_t buf[2048];   // read-ahead, so each packet isn't its own flash read
 	size_t bufStart;
 	size_t bufLen;
 } bleXfer;
@@ -1256,44 +1317,74 @@ static struct {
 static void bleAbortTransfer() {
 	if (!bleXfer.active) return;
 	if (bleXfer.file) bleXfer.file.close();
+	bleXfer.text = String();
 	bleXfer.active = false;
 	bleXfer.abortPending = bleConnected;
-	DebugLog.printf("[BLE] File stream aborted at offset %u.\n", (unsigned)bleXfer.next);
+	DebugLog.printf("[BLE] Stream aborted at offset %u.\n", (unsigned)bleXfer.next);
 }
 
-// expectedGen: the data file ID the phone saw in Status, or 0 to stream
-// whatever file is there. If the file has been replaced since, the stream is
-// refused (aborted) so the phone can't mix offsets from two different files.
-static void bleStartTransfer(size_t offset, uint32_t expectedGen) {
+// Called before a session file is deleted
+static void bleAbortTransferIfSession(const char *id) {
+	if (bleXfer.active && !bleXfer.fromText && strcmp(bleXfer.sessionId, id) == 0) bleAbortTransfer();
+}
+
+static void bleResetStream() {
 	bleAbortTransfer();
 	bleXfer.abortPending = false;
 	bleXfer.next = 0;
 	bleXfer.end = 0;
 	bleXfer.bufStart = 0;
 	bleXfer.bufLen = 0;
+	bleXfer.fromText = false;
+	bleXfer.sessionId[0] = '\0';
+}
 
-	if (expectedGen != 0 && expectedGen != dataFileGen) {
-		DebugLog.println("[BLE] Stream refused: the data file has changed since the phone last checked.");
+// "get <session id> <offset>": streams that session from `offset` to its
+// size right now. Rows logged meanwhile aren't included; the phone can ask
+// again from where the stream ended. Refused (aborted) if there's no such
+// session, e.g. it was already synced and deleted.
+static void bleStartSessionStream(const char *id, size_t offset) {
+	bleResetStream();
+	if (!fsMounted || !isValidSessionId(id) || !sessionExists(id)) {
+		DebugLog.printf("[BLE] Stream refused: no session %s.\n", id);
 		bleXfer.abortPending = true;
 		return;
 	}
-
-	if (fsMounted && LittleFS.exists(DATA_FILE_PATH)) {
-		if (logFile) logFile.flush(); // so the snapshot includes every row so far
-		bleXfer.file = LittleFS.open(DATA_FILE_PATH, FILE_READ);
-		if (!bleXfer.file) {
-			DebugLog.println("[BLE] Couldn't open data file for streaming.");
-			bleXfer.abortPending = true;
-			return;
-		}
-		// Rows appended after this point aren't included; the phone can
-		// ask again from where this stream ends.
-		bleXfer.end = bleXfer.file.size();
+	size_t size = sessionFileSize(id); // flushes the current session first
+	char path[64];
+	sessionCsvPath(id, path, sizeof(path));
+	bleXfer.file = LittleFS.open(path, FILE_READ);
+	if (!bleXfer.file) {
+		DebugLog.printf("[BLE] Couldn't open %s for streaming.\n", path);
+		bleXfer.abortPending = true;
+		return;
 	}
-	bleXfer.next = offset < bleXfer.end ? offset : bleXfer.end;
-	if (bleXfer.file) bleXfer.file.seek(bleXfer.next);
-	bleXfer.active = true; // a missing file streams as an empty one: just the end marker
-	DebugLog.printf("[BLE] Streaming data file from %u to %u.\n", (unsigned)bleXfer.next, (unsigned)bleXfer.end);
+	strlcpy(bleXfer.sessionId, id, sizeof(bleXfer.sessionId));
+	bleXfer.end = size;
+	bleXfer.next = offset < size ? offset : size;
+	bleXfer.file.seek(bleXfer.next);
+	bleXfer.active = true;
+	DebugLog.printf("[BLE] Streaming %s from %u to %u.\n", id, (unsigned)bleXfer.next, (unsigned)bleXfer.end);
+}
+
+// "list": streams one line per session, "<id>,<size>,<synced>,<1 if current>\n".
+static void bleStartListStream() {
+	bleResetStream();
+	String text;
+	if (fsMounted) {
+		forEachSession([&](const char *id, size_t size, size_t synced) {
+			text += id;
+			text += ',';
+			text += (unsigned)size;
+			text += ',';
+			text += (unsigned)synced;
+			text += strcmp(id, currentSessionId) == 0 ? ",1\n" : ",0\n";
+		});
+	}
+	bleXfer.text = text;
+	bleXfer.fromText = true;
+	bleXfer.end = bleXfer.text.length();
+	bleXfer.active = true;
 }
 
 static void bleTransferStep() {
@@ -1312,8 +1403,11 @@ static void bleTransferStep() {
 			putLE32(pkt, (uint32_t)bleXfer.end); // end marker
 			if (!bleNotify(bleDataChr, pkt, 4)) return; // retry next loop
 			if (bleXfer.file) bleXfer.file.close();
+			bleXfer.text = String();
 			bleXfer.active = false;
-			DebugLog.printf("[BLE] File stream complete (%u bytes).\n", (unsigned)bleXfer.end);
+			if (!bleXfer.fromText) {
+				DebugLog.printf("[BLE] Stream of %s complete (%u bytes).\n", bleXfer.sessionId, (unsigned)bleXfer.end);
+			}
 			return;
 		}
 
@@ -1321,7 +1415,13 @@ static void bleTransferStep() {
 		if (bleXfer.next >= bleXfer.bufStart + bleXfer.bufLen) {
 			size_t want = bleXfer.end - bleXfer.next;
 			if (want > sizeof(bleXfer.buf)) want = sizeof(bleXfer.buf);
-			size_t got = bleXfer.file.read(bleXfer.buf, want);
+			size_t got;
+			if (bleXfer.fromText) {
+				memcpy(bleXfer.buf, bleXfer.text.c_str() + bleXfer.next, want);
+				got = want;
+			} else {
+				got = bleXfer.file.read(bleXfer.buf, want);
+			}
 			if (got == 0) {
 				DebugLog.println("[BLE] Data file read failed.");
 				bleAbortTransfer();
@@ -1375,18 +1475,43 @@ static void bleSendLive() {
 	frameNo++;
 }
 
+// Session totals for Status, refreshed every few seconds (walking the
+// directory and reading each offset every second would be wasteful)
+static struct { uint32_t atMs; bool valid; unsigned count; size_t bytes; size_t synced; } sessionTotals;
+
+static void refreshSessionTotals(bool force) {
+	if (!force && sessionTotals.valid && millis() - sessionTotals.atMs < 5000) return;
+	unsigned count = 0;
+	size_t bytes = 0, synced = 0;
+	if (fsMounted) {
+		forEachSession([&](const char *id, size_t size, size_t done) {
+			count++;
+			bytes += size;
+			synced += done < size ? done : size;
+		});
+	}
+	sessionTotals.count = count;
+	sessionTotals.bytes = bytes;
+	sessionTotals.synced = synced;
+	sessionTotals.atMs = millis();
+	sessionTotals.valid = true;
+}
+
 static void bleUpdateStatus() {
-	size_t fileSize = dataFileSize();
+	refreshSessionTotals(false);
 	size_t fsFree = fsMounted ? LittleFS.totalBytes() - LittleFS.usedBytes() : 0;
 
+	// "sess" = session files on the logger; "file"/"synced" = their total
+	// size and how much of that is confirmed on Drive. ("gen" stays 0 so a
+	// page from before v11 just reports nothing to upload.)
 	char json[384];
 	int len = snprintf(json, sizeof(json),
 		"{\"fw\":\"%s\",\"ota\":\"%s\",\"time\":%s,\"now\":%ld,\"log\":%s,"
-		"\"gen\":%u,\"file\":%u,\"synced\":%u,\"fsFree\":%u,\"heap\":%u,\"minHeap\":%u,"
+		"\"gen\":0,\"sess\":%u,\"file\":%u,\"synced\":%u,\"fsFree\":%u,\"heap\":%u,\"minHeap\":%u,"
 		"\"up\":%lu,\"xfer\":%s,\"mtu\":%u,\"upd\":%u,\"evms\":%d,\"evmsErr\":%u,\"aux\":%u}",
 		FW_VERSION, otaRunningStateName(), timeSynced ? "true" : "false",
 		(long)time(nullptr), logFile ? "true" : "false",
-		(unsigned)dataFileGen, (unsigned)fileSize, (unsigned)readSyncOffset(), (unsigned)fsFree,
+		sessionTotals.count, (unsigned)sessionTotals.bytes, (unsigned)sessionTotals.synced, (unsigned)fsFree,
 		(unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
 		(unsigned long)(millis() / 1000), bleXfer.active ? "true" : "false",
 		(unsigned)blePeerMtu, (unsigned)bleOtaState,
@@ -1396,30 +1521,30 @@ static void bleUpdateStatus() {
 	}
 }
 
-// "ack <gen> <offset>": the phone has stored everything before <offset> on
-// Drive. Moves the shared sync offset forward (the home sync uses the same
-// one), or deletes the file once all of it is confirmed.
-static void bleHandleAck(uint32_t gen, size_t offset) {
-	if (dataFileGen == 0 || !fsMounted || !LittleFS.exists(DATA_FILE_PATH)) {
-		DebugLog.println("[BLE] Confirm ignored: there's no data file.");
+// "ack <session id> <offset>": the phone has stored everything before
+// <offset> of that session on Drive. Moves its sync offset forward (never
+// back); a finished session is deleted once all of it is confirmed, while
+// the current one just records progress and keeps growing.
+static void bleHandleAck(const char *id, size_t offset) {
+	if (!fsMounted || !isValidSessionId(id) || !sessionExists(id)) {
+		DebugLog.printf("[BLE] Confirm ignored: no session %s.\n", id);
 		return;
 	}
-	if (gen != dataFileGen) {
-		DebugLog.println("[BLE] Confirm ignored: the data file has changed since it was streamed.");
-		return;
-	}
-	size_t size = dataFileSize();
+	size_t size = sessionFileSize(id);
 	if (offset > size) {
-		DebugLog.printf("[BLE] Confirm ignored: offset %u is past the end of the file (%u).\n", (unsigned)offset, (unsigned)size);
+		DebugLog.printf("[BLE] Confirm ignored: offset %u is past the end of %s (%u).\n", (unsigned)offset, id, (unsigned)size);
 		return;
 	}
-	if (offset == size) {
-		removeDataFile();
-		DebugLog.printf("[BLE] Phone confirmed all %u bytes are on Drive; data file cleared.\n", (unsigned)size);
-	} else if (offset > readSyncOffset()) {
-		writeSyncOffset(offset);
-		DebugLog.printf("[BLE] Phone confirmed %u of %u bytes are on Drive.\n", (unsigned)offset, (unsigned)size);
+	if (offset <= readSessionOffset(id)) return; // already recorded
+	bool isCurrent = strcmp(id, currentSessionId) == 0;
+	if (offset == size && !isCurrent) {
+		removeSession(id);
+		DebugLog.printf("[BLE] All of %s (%u bytes) is on Drive; deleted.\n", id, (unsigned)size);
+	} else {
+		writeSessionOffset(id, offset);
+		DebugLog.printf("[BLE] %u of %u bytes of %s are on Drive.\n", (unsigned)offset, (unsigned)size, id);
 	}
+	refreshSessionTotals(true);
 }
 
 // --- Firmware update over BLE (loop() side) ---
@@ -1615,16 +1740,17 @@ static void bleOtaLoop() {
 
 static void bleHandleCommand(char source, const char *cmd) {
 	if (source == BLE_SRC_COMMIT) {
-		unsigned long gen = 0, offset = 0, size = 0;
+		unsigned long offset = 0, size = 0;
 		char hashHex[65] = {0};
+		char id[SESSION_ID_MAX] = {0};
 		if (strcmp(cmd, "pair") == 0) {
 			// The page writes this before uploading (to get pairing out of the
 			// way) and on connect when new firmware is pending: a working
 			// paired link confirms the new image, like a dashboard visit.
 			otaNoteClientSeen();
 			DebugLog.println("[BLE] Paired link confirmed.");
-		} else if (sscanf(cmd, "ack %lu %lu", &gen, &offset) == 2) {
-			bleHandleAck((uint32_t)gen, (size_t)offset);
+		} else if (sscanf(cmd, "ack %39s %lu", id, &offset) == 2) {
+			bleHandleAck(id, (size_t)offset);
 		} else if (sscanf(cmd, "ota begin %lu %64s", &size, hashHex) == 2) {
 			bleOtaBegin((size_t)size, hashHex);
 		} else if (strcmp(cmd, "ota end") == 0) {
@@ -1645,17 +1771,20 @@ static void bleHandleCommand(char source, const char *cmd) {
 		}
 		struct timeval tv = { (time_t)epoch, 0 };
 		settimeofday(&tv, nullptr);
-		bool wasSynced = timeSynced;
-		timeSynced = true;
+		timeSynced = true; // the next row logged starts a session if none is open
 		DebugLog.printf("[BLE] Clock set from phone (%lld).\n", epoch);
-		if (!wasSynced) {
-			enableDataLogging();
-		}
+	} else if (strcmp(cmd, "list") == 0) {
+		bleStartListStream();
 	} else if (strncmp(cmd, "get ", 4) == 0) {
-		// "get <offset>" or "get <offset> <gen>"
-		unsigned long offset = 0, gen = 0;
-		sscanf(cmd + 4, "%lu %lu", &offset, &gen);
-		bleStartTransfer((size_t)offset, (uint32_t)gen);
+		// "get <session id> <offset>"
+		char id[SESSION_ID_MAX] = {0};
+		unsigned long offset = 0;
+		if (sscanf(cmd + 4, "%39s %lu", id, &offset) >= 1) {
+			bleStartSessionStream(id, (size_t)offset);
+		} else {
+			bleResetStream();
+			bleXfer.abortPending = true;
+		}
 	} else if (strcmp(cmd, "stop") == 0) {
 		bleAbortTransfer();
 		bleXfer.abortPending = false; // the phone asked; no need to tell it
@@ -1801,7 +1930,6 @@ void setup() {
 		Serial.println("Flash filesystem mount failed. Check the partition table includes a 'spiffs' data partition.");
 	} else {
 		fsMounted = true;
-		loadDataFileGen();
 		Serial.printf("Flash filesystem mounted (%u of %u bytes used).\n", (unsigned)LittleFS.usedBytes(), (unsigned)LittleFS.totalBytes());
 		if (!openDebugLogFile()) {
 			if (DEBUG_LOG_ENABLED) {
@@ -1810,6 +1938,8 @@ void setup() {
 				Serial.println("Debugging turned off.");
 			}
 		}
+		migrateLegacyDataFile();
+		cleanUpSessions();
 	}
 
 	WiFi.mode(WIFI_STA);
@@ -1912,14 +2042,9 @@ void setup() {
 		DebugLog.println("CAN initialization failed. Check CAN wiring and transceiver.");
 	}
 
-	// Flash storage is already mounted (see top of setup()); open the data
-	// file now if NTP set the clock, otherwise once the phone sets it over BLE.
-	if (fsMounted) {
-		if (timeSynced) {
-			enableDataLogging();
-		} else {
-			DebugLog.println("Time not synced at boot; logging starts once a phone sets the clock over BLE.");
-		}
+	// Sessions are created by the first row logged once the clock is set
+	if (fsMounted && !timeSynced) {
+		DebugLog.println("Time not synced at boot; logging starts once a phone sets the clock over BLE.");
 	}
 
 	memset(bmsModules, 0, sizeof(bmsModules));
@@ -2021,277 +2146,12 @@ void processBmsMessage(uint32_t packetId, const uint8_t data[8], size_t length) 
 	}
 }
 
-#include <HTTPClient.h>
-#include <WiFiClientSecure.h>
-
-// A ride's worth of data can exceed what fits in one RAM allocation (seen in
-// practice: many short rides sharing one growing file). Reading/uploading in
-// chunks instead of one big buffer avoids needing a single large contiguous
-// allocation.
-//
-// The chunk size is adaptive rather than fixed: testing showed a 32KB
-// malloc() fail with 244KB free heap and a 110KB largest block reported
-// available, and — after shrinking to 16KB specifically to stay under a
-// ~40KB floor observed during that failure — a 16KB malloc() then ALSO fail
-// with a 40KB largest block still reported available. In both cases the
-// reported "largest free block" was comfortably bigger than the request that
-// failed, so it isn't a reliable predictor of what will actually succeed
-// here. Rather than continuing to guess a fixed "safe" size against numbers
-// that don't seem to line up with reality, mallocChunkAdaptive() just tries
-// the preferred size and halves it on failure until something works (or a
-// floor is hit), and reads exactly that much — so chunk sizes vary at
-// runtime based on what's actually available, not a static guess.
-static const size_t UPLOAD_CHUNK_SIZE = 16384;
-static const size_t MIN_UPLOAD_CHUNK_SIZE = 512;
-static const int MAX_UPLOAD_CHUNKS = 128;
-// Hard cap on total bytes read into RAM in one batch, independent of how
-// much more memory is technically available. Found the real cause of every
-// "mystery" heap failure chased earlier: reading everything that would fit
-// (once, 196KB across 26 chunks) starved WiFi of the memory it needs to
-// initialize its own task/buffers on the way back up afterward
-// (`wifi:create wifi task: failed to create task`). Capping how much we ever
-// hold at once guarantees WiFi has room to start regardless of exactly how
-// much total heap turns out to be available at that moment.
-static const size_t MAX_BATCH_BYTES = 32768;
-
-struct UploadChunk {
-    uint8_t *data;
-    size_t length;
-};
-
-// Tries `desired` bytes, halving on failure down to MIN_UPLOAD_CHUNK_SIZE.
-// Returns the buffer and sets *outSize to whatever size actually succeeded,
-// or returns nullptr if even the floor size failed.
-static uint8_t *mallocChunkAdaptive(size_t desired, size_t *outSize) {
-    size_t trySize = desired;
-    while (trySize >= MIN_UPLOAD_CHUNK_SIZE) {
-        uint8_t *buf = (uint8_t *)malloc(trySize);
-        if (buf) {
-            *outSize = trySize;
-            return buf;
-        }
-        trySize /= 2;
-    }
-    *outSize = 0;
-    return nullptr;
-}
-
-// Single-attempt chunked read (see readDataFileToChunks() for the retry
-// wrapper), starting at startOffset (bytes already synced from a previous
-// batch). *outBytesRead is the total across all chunks in this batch;
-// *outReachedEOF says whether this batch reached the end of the file (i.e.
-// nothing will remain unsynced once this batch uploads), or stopped early
-// (hit the chunk cap, or ran out of memory) with more left for next time —
-// CAN reception is blocked for the whole sync attempt, so the file can't
-// grow out from under this read mid-way.
-//
-// Returns the chunk count (>= 0, possibly 0 at genuine EOF) on any run that
-// made progress or found nothing left to do. Only returns -1 — a real
-// failure worth retrying via readDataFileToChunks() — for an
-// actual I/O problem (open/seek/short-read), or hitting the memory ceiling
-// before a single chunk could be read at all. Running out of memory *after*
-// reading at least one chunk is treated as a normal stopping point, not a
-// failure: whatever was read is still good data, worth uploading and
-// resuming from rather than discarding and starting over.
-static int readDataFileToChunksOnce(UploadChunk *chunks, int maxChunks, size_t startOffset, size_t *outBytesRead, bool *outReachedEOF) {
-    File fileToStream = LittleFS.open(DATA_FILE_PATH, FILE_READ);
-    if (!fileToStream) {
-        DebugLog.println("[Uploader] Failed to open data file for reading.");
-        return -1;
-    }
-    if (startOffset > 0 && !fileToStream.seek(startOffset)) {
-        DebugLog.println("[Uploader] Failed to seek to sync offset.");
-        fileToStream.close();
-        return -1;
-    }
-
-    int chunkCount = 0;
-    size_t totalBytes = 0;
-    bool ioFailure = false;
-    while (fileToStream.available() > 0) {
-        if (chunkCount >= maxChunks) {
-            // Not a failure — upload what we have and continue from here next sync.
-            DebugLog.printf("[Uploader] Batch limit (%d chunks) reached; remaining data will sync next time.\n", maxChunks);
-            break;
-        }
-        if (totalBytes >= MAX_BATCH_BYTES) {
-            // Not a failure either — deliberately stop well short of "everything
-            // that fits" so WiFi has enough free heap left to start up afterward.
-            DebugLog.printf("[Uploader] Batch size cap (%u bytes) reached; remaining data will sync next time.\n", (unsigned)MAX_BATCH_BYTES);
-            break;
-        }
-
-        size_t desired = (size_t)fileToStream.available();
-        if (desired > UPLOAD_CHUNK_SIZE) desired = UPLOAD_CHUNK_SIZE;
-
-        size_t toRead = 0;
-        uint8_t *buf = mallocChunkAdaptive(desired, &toRead);
-        if (!buf) {
-            // Also not a failure if we already have something: stop here,
-            // upload what fit, and continue from this point next sync.
-            DebugLog.printf("[Uploader] Out of memory for further chunks (have %d so far); uploading that and continuing next sync. Free heap: %u, largest block: %u\n",
-                chunkCount, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
-            break;
-        }
-        if (toRead < desired) {
-            DebugLog.printf("[Uploader] Wanted %u-byte chunk, only got %u; continuing with smaller chunks.\n",
-                (unsigned)desired, (unsigned)toRead);
-        }
-
-        size_t got = fileToStream.read(buf, toRead);
-        if (got != toRead) {
-            DebugLog.println("[Uploader] Short read while chunking data file.");
-            free(buf);
-            ioFailure = true;
-            break;
-        }
-
-        chunks[chunkCount].data = buf;
-        chunks[chunkCount].length = got;
-        totalBytes += got;
-        chunkCount++;
-    }
-    bool reachedEOF = !ioFailure && (fileToStream.available() == 0);
-    fileToStream.close();
-
-    if (ioFailure) {
-        for (int i = 0; i < chunkCount; ++i) free(chunks[i].data);
-        return -1;
-    }
-    if (chunkCount == 0 && !reachedEOF) {
-        // Couldn't make any progress at all this attempt (out of memory
-        // before even the first chunk) — signal failure so the retry
-        // wrapper gives it another shot rather than reporting a hollow
-        // "success" with nothing to actually upload.
-        return -1;
-    }
-
-    *outBytesRead = totalBytes;
-    *outReachedEOF = reachedEOF;
-    return chunkCount;
-}
-
-// Reads (a batch of, starting at startOffset) the data file into RAM chunks.
-// The whole batch is read up front so the later upload step is pure network
-// I/O. Returns the chunk count (>= 0) on success, or -1 on failure.
-//
-// Retries are mostly for the out-of-memory case (heap may have freed up a
-// little after a short pause); internal flash reads don't glitch the way the
-// old SD bus did, so no remount is needed between attempts.
-static int readDataFileToChunks(UploadChunk *chunks, int maxChunks, size_t startOffset, size_t *outBytesRead, bool *outReachedEOF) {
-    const int MAX_READ_ATTEMPTS = 3;
-    for (int attempt = 1; attempt <= MAX_READ_ATTEMPTS; ++attempt) {
-        if (attempt > 1) {
-            DebugLog.printf("[Uploader] Retrying data file read (attempt %d/%d)...\n", attempt, MAX_READ_ATTEMPTS);
-            delay(200);
-        }
-
-        int chunkCount = readDataFileToChunksOnce(chunks, maxChunks, startOffset, outBytesRead, outReachedEOF);
-        if (chunkCount >= 0) {
-            DebugLog.printf("[Uploader] Read %u bytes into %d chunk(s) from offset %u%s.\n",
-                (unsigned)*outBytesRead, chunkCount, (unsigned)startOffset, *outReachedEOF ? " (reached end of file)" : "");
-            return chunkCount;
-        }
-    }
-
-    DebugLog.println("[Uploader] Giving up after repeated data file read failures.");
-    return -1;
-}
-
-// POSTs one chunk; the backend appends it to the persistent Drive file
-// (isFirstChunk tells it whether to strip a leading header line, since only
-// the first chunk of a batch can contain one). No file access — call only once
-// WiFi is connected.
-static bool uploadOneChunk(uint8_t *buffer, size_t size, bool isFirstChunk) {
-    DebugLog.printf("[Uploader] Uploading chunk (%d bytes, first=%s)...\n", (int)size, isFirstChunk ? "true" : "false");
-
-    String serverPath = String(SECRET_UPLOAD_SCRIPT_PATH) + "?filename=data.csv&first=" + (isFirstChunk ? "true" : "false");
-    String fullUrl = "https://script.google.com" + serverPath;
-
-    WiFiClientSecure client;
-    client.setInsecure(); // Bypass strict Google certificate chains
-
-    HTTPClient http;
-    http.setTimeout(25000); // 25 seconds for slow cellular links
-    // Handled manually below: Google Apps Script's /exec endpoint 302-redirects to a
-    // signed googleusercontent.com URL, and HTTPClient can't reliably resend a
-    // streamed file body when auto-following a redirect.
-    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
-
-    bool success = false;
-
-    if (http.begin(client, fullUrl)) {
-        http.addHeader("Content-Type", "text/csv");
-
-        int httpCode = http.sendRequest("POST", buffer, size);
-
-        if (httpCode == HTTP_CODE_FOUND || httpCode == HTTP_CODE_MOVED_PERMANENTLY || httpCode == HTTP_CODE_TEMPORARY_REDIRECT) {
-            // Google has already executed doPost() and computed the result by this point;
-            // the redirect target just serves that result back and only accepts GET (no body).
-            String redirectUrl = http.getLocation();
-            http.end();
-
-            if (redirectUrl.length() > 0) {
-                DebugLog.println("[Uploader] Following redirect to execution result...");
-                if (http.begin(client, redirectUrl)) {
-                    httpCode = http.GET();
-                } else {
-                    DebugLog.println("[Uploader] Failed to initialize redirect connection handle.");
-                }
-            } else {
-                DebugLog.println("[Uploader] Redirect response missing Location header.");
-            }
-        }
-
-        if (httpCode > 0) {
-            String response = http.getString();
-            DebugLog.printf("[Uploader] Server response code: %d\n", httpCode);
-            DebugLog.println("[Uploader] Response: " + response);
-
-            success = response.indexOf("UPLOAD_SUCCESS") != -1;
-            if (success) {
-                DebugLog.println("[Uploader] Chunk archived to Google Drive.");
-            }
-        } else {
-            DebugLog.printf("[Uploader] Transport layer failed: %s\n", http.errorToString(httpCode).c_str());
-        }
-        http.end();
-    } else {
-        DebugLog.println("[Uploader] Failed to initialize connection handle.");
-    }
-
-    return success;
-}
-
-// Uploads a sequence of already-read chunks, stopping at the first failure
-// rather than skipping ahead (so a partial failure never leaves a gap in the
-// uploaded data — this batch just gets retried from its starting offset next
-// sync, at the cost of possible duplicate rows if some chunks had already
-// landed). batchStartsAtFileBeginning should be true only when this batch's
-// offset is 0 — only then can its first chunk possibly contain a CSV header
-// for uploadOneChunk() to flag. Frees every chunk buffer before returning, on
-// every path. Returns true only if every chunk was uploaded successfully.
-static bool uploadChunksToGoogleDrive(UploadChunk *chunks, int chunkCount, bool batchStartsAtFileBeginning) {
-    bool allOk = (WiFi.status() == WL_CONNECTED);
-    if (!allOk) {
-        DebugLog.println("[Uploader] Error: Wi-Fi disconnected.");
-    }
-
-    for (int i = 0; i < chunkCount; ++i) {
-        if (allOk) {
-            allOk = uploadOneChunk(chunks[i].data, chunks[i].length, batchStartsAtFileBeginning && i == 0);
-        }
-        free(chunks[i].data);
-        chunks[i].data = nullptr;
-    }
-
-    return allOk;
-}
-
+// (Before v11 a home-WiFi sync lived here: once the bike sat idle within
+// range of home WiFi, the logger uploaded its data file to Drive itself,
+// blocking CAN reception while it did. The phone page's Sync to Drive over
+// Bluetooth replaces it.)
 
 void loop() {
-	static uint32_t lastPrint = 0;
-
 	// 1. Continuous high-speed CAN packet processing
 	twai_message_t message;
 	if (twai_receive(&message, 0) == ESP_OK) {
@@ -2301,177 +2161,10 @@ void loop() {
 	}
 	logScheduler();
 
-	// Serve dashboard / OTA requests from access point clients
+	// 2. Dashboard / WiFi OTA requests from access point clients, the OTA
+	// rollback safety net, and the Bluetooth interface
 	server.handleClient();
 	ElegantOTA.loop();
 	otaSafetyLoop();
 	bleLoop();
-
-	// 2. THE IDLE PROXIMITY ENGINE (Monitors home location arrival states)
-	if (isPackIdle()) {
-		if (!trackingZeroCurrent) {
-			zeroCurrentStartTime = millis();
-			trackingZeroCurrent = true;
-			hasScannedThisIdleSession = false;
-			DebugLog.print("Vehicle Idle...");
-		}
-
-		// If current stays at exactly 0.0A for 15 seconds straight, scan for garage network
-		// Not while a fresh OTA image is unconfirmed: the sync takes the AP down
-		// and blocks the loop, which would stop the dashboard visit that
-		// confirms it and could run into the rollback deadline mid-sync.
-		if (trackingZeroCurrent && (millis() - zeroCurrentStartTime >= 15000) && !hasScannedThisIdleSession && !otaPendingVerify && !bleOtaBusy()) {
-			hasScannedThisIdleSession = true;
-
-			DebugLog.println("\n[Idle Sensor] Vehicle stationary for 15s.");
-
-			if (!LittleFS.exists(DATA_FILE_PATH)) {
-				DebugLog.println("[Idle Sensor] No data file this session; nothing to upload.");
-			} else {
-				bleAbortTransfer(); // the sync reads, and may delete, the data file
-				DebugLog.println("[Idle Sensor] Booting up Wi-Fi Radio Hardware...");
-
-				// 1. Reactivate station mode cleanly without dropping credential buffers
-				WiFi.mode(WIFI_STA);
-				delay(400);
-				WiFi.disconnect(false); // Soft reset channels only, leaves parameters safe!
-				delay(300);
-
-				DebugLog.println("[Idle Sensor] Scanning for Home Wi-Fi...");
-
-				int networkCount = WiFi.scanNetworks();
-				bool foundHome = false;
-
-				for (int i = 0; i < networkCount; ++i) {
-					if (WiFi.SSID(i) == String(home_ssid)) {
-						foundHome = true;
-						break;
-					}
-				}
-				WiFi.scanDelete();
-
-				if (!foundHome) {
-					DebugLog.println("[Idle Sensor] Home network not spotted. Going dark.");
-				} else {
-					DebugLog.println("[Idle Sensor] Home Wi-Fi within range! Syncing full backlog, one batch at a time...");
-
-					// Keep looping — read a batch (radio off), connect, upload it,
-					// and if there's still more backlog, go straight into the
-					// next batch — until the whole file is drained or something
-					// stops progress. Deliberately unhurried: as long as the
-					// vehicle stays parked here, blocking CAN reception a while
-					// longer to fully catch up is an acceptable trade for never
-					// losing logged rows to a capped per-visit sync.
-					bool keepGoing = true;
-					int batchNum = 0;
-					const int MAX_BATCHES_PER_SESSION = 500; // safety backstop, not an expected ceiling
-
-					while (keepGoing && batchNum < MAX_BATCHES_PER_SESSION) {
-						batchNum++;
-
-						// Radio off for the file read — already off from the scan
-						// above on the first batch; a prior batch's upload left
-						// it on, so later batches need to power it down again.
-						WiFi.disconnect(true);
-						WiFi.mode(WIFI_OFF);
-						delay(200);
-
-						if (logFile) { logFile.close(); } // release the handle before the reinit below
-						UploadChunk pendingChunks[MAX_UPLOAD_CHUNKS];
-						size_t syncStartOffset = readSyncOffset();
-						size_t pendingBytesRead = 0;
-						bool pendingReachedEOF = false;
-						int pendingChunkCount = readDataFileToChunks(pendingChunks, MAX_UPLOAD_CHUNKS, syncStartOffset, &pendingBytesRead, &pendingReachedEOF);
-
-						if (pendingChunkCount < 0) {
-							DebugLog.println("[Idle Sensor] Read failed; will resume this backlog next sync.");
-							break;
-						}
-						if (pendingChunkCount == 0) {
-							// Nothing left to read — already fully synced (e.g. a
-							// prior session finished but cleanup didn't run).
-							if (pendingReachedEOF) {
-								removeDataFile();
-								DebugLog.println("[Idle Sensor] Data file was already fully synced; cleared.");
-							}
-							break;
-						}
-
-						// --- FORCE AN ABSOLUTE HARDWARE & STACK REBOOT OF THE RADIO ---
-						WiFi.disconnect(true, true); // True #2 completely clears stored system credentials
-						WiFi.mode(WIFI_OFF);         // Shut down native stack drivers completely
-						delay(200);                  // Let registers drain completely
-
-						WiFi.mode(WIFI_STA);         // Spin up a brand new, empty network profile instance
-						delay(200);
-						// ---------------------------------------------------------------
-
-						DebugLog.printf("[Idle Sensor] Connecting to Home Router for batch %d...\n", batchNum);
-						WiFi.begin(home_ssid, home_password);
-						int connectAttempts = 0;
-
-						while (WiFi.status() != WL_CONNECTED && connectAttempts < 20) {
-							delay(500);
-							DebugLog.print(".");
-							connectAttempts++;
-						}
-
-						if (WiFi.status() != WL_CONNECTED) {
-							DebugLog.println("\n[Idle Sensor] Lost the home connection mid-sync; will resume this backlog next sync.");
-							for (int i = 0; i < pendingChunkCount; ++i) {
-								if (pendingChunks[i].data) free(pendingChunks[i].data);
-							}
-							break;
-						}
-						DebugLog.print("\n[Idle Sensor] Connected! IP: ");
-						DebugLog.println(WiFi.localIP());
-
-						// EXECUTE THE SECURE SYNCHRONIZATION PIPELINE — pure network
-						// I/O from here, the batch was already read into RAM above.
-						bool uploadSucceeded = uploadChunksToGoogleDrive(pendingChunks, pendingChunkCount, syncStartOffset == 0); // frees chunks internally
-
-						if (!uploadSucceeded) {
-							DebugLog.println("[Idle Sensor] Upload failed; will resume this backlog next sync.");
-							break;
-						}
-
-						size_t newOffset = syncStartOffset + pendingBytesRead;
-						if (pendingReachedEOF) {
-							removeDataFile(); // fully synced — next row logged starts a fresh file
-							DebugLog.println("[Idle Sensor] Data file fully synced and cleared.");
-							keepGoing = false;
-						} else {
-							writeSyncOffset(newOffset);
-							DebugLog.printf("[Idle Sensor] Synced %u bytes so far this visit; more remains, continuing...\n", (unsigned)newOffset);
-							// keepGoing stays true — loop straight into the next batch.
-						}
-					}
-				}
-
-				startAccessPoint(); // sync is done with home WiFi; bring the AP back
-			}
-		}
-	} else {
-		// Vehicle is drawing power or regen-braking! Reset tracking states instantly
-		if (trackingZeroCurrent && !hasScannedThisIdleSession) {
-			DebugLog.println(); // close off the "Vehicle Idle..." dot line
-		}
-		trackingZeroCurrent = false;
-		if (hasScannedThisIdleSession) {
-			startAccessPoint(); // no-op unless a sync left the radio off the AP
-			hasScannedThisIdleSession = false;
-		}
-	}
-
-	// 3. Keep-Alive Diagnostics print block
-	if (millis() - lastPrint >= 1000) {
-		lastPrint = millis();
-		if (isPackIdle()) {
-			if (!hasScannedThisIdleSession) {
-				Serial.print(".");
-			}
-		} else {
-			Serial.println("Waiting for CAN data... [Bike Moving]");
-		}
-	}
 }
