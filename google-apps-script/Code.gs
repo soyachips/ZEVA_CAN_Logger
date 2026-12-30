@@ -478,6 +478,11 @@ var DEMO_SUFFIX = /-de30[0-9a-f]{4}$/;
 
 function createDemoData() {
   var root = sessionsRoot_();
+  // Kept fast: Drive calls are the slow part (~0.5-1 s each), so folders are
+  // looked up once, nothing but the CSVs is written per session (demo data
+  // needs no running-totals file: each session arrives whole), and the index
+  // is read and written once at the end.
+  var ctx = { root: root, folders: {}, entries: [] };
   var DAY = 864e5, made = 0;
   var start = Date.UTC(2026, 8, 7);              // 7 Sep 2026
   var weeks = 16;
@@ -495,11 +500,25 @@ function createDemoData() {
     var days = [1, 4];                                        // rides on Tue and Fri
     for (var r = 0; r < days.length; r++) {
       var t0 = start + (w * 7 + days[r]) * DAY + (7.5 + rnd()) * 3600000;
-      writeDemoSession_(root, t0, 'ride', made++, demoRide_(t0, R, off, rnd));
+      writeDemoSession_(ctx, t0, 'ride', made++, demoRide_(t0, R, off, rnd));
     }
     var c0 = start + (w * 7 + 5) * DAY + 19 * 3600000;       // a charge on Saturday evening
-    writeDemoSession_(root, c0, 'charge', made++, demoCharge_(c0, R, off, rnd));
+    writeDemoSession_(ctx, c0, 'charge', made++, demoCharge_(c0, R, off, rnd));
   }
+
+  // One index update for all of them
+  var it = root.getFilesByName(INDEX_NAME);
+  var indexFile = it.hasNext() ? it.next() : null;
+  var index = null;
+  if (indexFile) {
+    try { index = JSON.parse(indexFile.getBlob().getDataAsString()); } catch (err) { index = null; }
+  }
+  if (!index || !index.sessions) index = { sessions: {} };
+  index.version = 2;
+  ctx.entries.forEach(function (e) { index.sessions[e.id] = e; });
+  var json = JSON.stringify(index);
+  if (indexFile) indexFile.setContent(json);
+  else root.createFile(INDEX_NAME, json, 'application/json');
   console.log('Demo data created: ' + made + ' sessions (' + weeks + ' weeks). Run removeDemoData() to delete them.');
 }
 
@@ -524,18 +543,24 @@ function removeDemoData() {
   console.log('Removed ' + removed + ' demo sessions (moved to Drive\'s Bin). Real and imported sessions are untouched.');
 }
 
-function writeDemoSession_(root, t0, kind, n, text) {
+function writeDemoSession_(ctx, t0, kind, n, text) {
   var id = demoStamp_(t0, true) + '-' + kind + '-de30' + ('000' + n.toString(16)).slice(-4);
   var match = SESSION_ID_PATTERN.exec(id);
-  var folder = getOrCreateFolder_(root, sessionMonthFolder_(match));
+  var monthName = sessionMonthFolder_(match);
+  var folder = ctx.folders[monthName] || (ctx.folders[monthName] = getOrCreateFolder_(ctx.root, monthName));
   var name = sessionFileName_(match);
   var old = folder.getFilesByName(name);
   if (old.hasNext()) old.next().setTrashed(true);   // re-running replaces, never duplicates
-  var file = folder.createFile(name, csvHeader_(26) + text, 'text/csv');
+  var csv = csvHeader_(26) + text;
+  var file = folder.createFile(name, csv, 'text/csv');
   var st = newStats_(id, kind);
   st.demo = true;
   foldRows_(st, text);
-  saveStatsAndIndex_(root, st, file);
+  st.name = name;
+  st.fileId = file.getId();
+  st.bytes = csv.length;
+  st.updated = new Date().toISOString();
+  ctx.entries.push(summaryOf_(st));
 }
 
 // A 15-20 minute ride: bursts to ~200 A, cruising, stops and a little regen,

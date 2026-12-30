@@ -17,7 +17,7 @@
 
 function doGet() {
   return HtmlService.createHtmlOutputFromFile('History')
-    .setTitle('ZEVA cell health')
+    .setTitle('ZEVA BMS Cell Health')
     .addMetaTag('viewport', 'width=device-width, initial-scale=1');
 }
 
