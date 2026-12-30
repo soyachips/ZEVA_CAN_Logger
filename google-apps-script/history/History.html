@@ -266,11 +266,35 @@ function drawTrend() {
       borderWidth: hi ? 2.5 : 1, pointRadius: hi ? 3 : 1.5, order: hi ? 0 : 1, tension: 0,
     });
   }
+  // Date axis: with only a session or two, Chart.js would stretch a bare
+  // linear axis over years; keep at least a two-week window around the data,
+  // and show years once the history spans most of one.
+  const xs = datasets.flatMap(d => d.data.map(p => p.x));
+  const DAY = 864e5;
+  let xMin = Math.min(...xs), xMax = Math.max(...xs);
+  if (!xs.length) { xMin = Date.now() - 7 * DAY; xMax = Date.now() + 7 * DAY; }
+  if (xMax - xMin < 14 * DAY) {
+    const mid = (xMin + xMax) / 2;
+    xMin = mid - 7 * DAY;
+    xMax = mid + 7 * DAY;
+  } else {
+    const pad = (xMax - xMin) * 0.03;
+    xMin -= pad;
+    xMax += pad;
+  }
+  const withYear = xMax - xMin > 300 * DAY;
+  const fmtAxis = v => new Date(v).toLocaleDateString([], withYear
+    ? { month: 'short', year: '2-digit' } : { day: 'numeric', month: 'short' });
+  const opts = chartOptions(m.unit, v => fmtDate(new Date(v)), true);
+  opts.scales.x.min = xMin;
+  opts.scales.x.max = xMax;
+  opts.scales.x.ticks.callback = v => fmtAxis(v);
+
   if (trendChart) trendChart.destroy();
   trendChart = new Chart($('trendChart'), {
     type: 'line',
     data: { datasets },
-    options: chartOptions(m.unit, v => fmtDay(v), true),
+    options: opts,
   });
   $('trendLegend').innerHTML = watchCells.map(c => `<span style="--c:${cellColor(c)}">Cell ${c}</span>`).join('')
     + '<span style="--c:rgba(150,150,150,0.6)">Other cells</span>';
