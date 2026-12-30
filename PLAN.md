@@ -34,9 +34,8 @@ v11 ran fine and was confirmed, then hung at startup before WiFi or Bluetooth ca
 - [ ] Note the end-of-charge behaviour so the history's **End of charge** figures make sense
 
 ## Google side
-- [x] Upload script (CAN Logger project) on Code.gs v3, `DRIVE_FOLDER_ID` set
-- [ ] **Update the upload script to Code.gs v4** (paste, then Deploy > Manage deployments > New version) before syncing from v15 — the page refuses to sync until **Test connection** shows v4
-- [ ] Paste the updated `History.html` into the history project and deploy a new version (temperature and Ah in the session list and detail)
+- [x] Upload script (CAN Logger project) on Code.gs v4, `DRIVE_FOLDER_ID` set — **Test connection** shows v4 (31 Dec 2026)
+- [x] History project updated to the v15 `History.html` (temperature and Ah in the session list and detail) — deployed 31 Dec 2026
 - [x] History page project deployed "Only myself", title "ZEVA BMS Cell Health"
 - [x] Old `data.csv` imported (it held one ride: 14 Sep 2026)
 - [ ] Paste the latest `Code.gs` (fast `createDemoData`) if not done yet
