@@ -93,6 +93,13 @@ It's a **separate project** so it can be deployed with access **Only myself** (y
 
 The thresholds (`WATCH`, `BAD`) are rough starting points; tune them as your own history builds up.
 
+### Importing the old `data.csv`
+Firmware before v11 synced everything into one ever-growing `data.csv` in the Drive folder. `importLegacyDataCsv()` in `Code.gs` splits it into ride sessions, exactly as if each had been synced from the logger (a file per ride under `sessions/`, with health figures and index entries), so the history page includes them. A gap of more than 10 minutes between rows starts a new ride; everything is filed as a ride. Old firmware wrote each row about 30 times, so exact repeats are dropped, and stray header lines and damaged rows are skipped. `data.csv` itself is left untouched.
+
+To run it: in the **CAN Logger** project (with the current `Code.gs` pasted in and saved), pick `importLegacyDataCsv` in the function list at the top of the editor and click **Run**. Approve the extra permissions it asks for (reading the file in pieces and scheduling its own next run). It reads `data.csv` a few MB at a time, so size doesn't matter; Apps Script stops a run after 6 minutes, so it saves its progress in `sessions/import-state.json` and schedules itself to carry on a minute later until done — follow along under **Executions** in the left sidebar, which logs the percentage, then "Import finished: … rides". Running it again afterwards does nothing; `resetLegacyImport()` forgets the progress if you ever need to start over (after deleting the imported rides).
+
+Timestamps in rows logged before firmware v5 are an hour off for most of the year (see [Boot sequence](#boot-sequence)); that doesn't affect the health figures.
+
 ## Boot sequence
 1. Start the boot watchdog and decide whether this is a [safe-mode](#boot-watchdog-and-safe-mode) boot.
 2. Mount flash (skipped in safe mode). Nothing else touches storage during boot.

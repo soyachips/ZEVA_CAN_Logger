@@ -21,16 +21,20 @@ function doGet() {
     .addMetaTag('viewport', 'width=device-width, initial-scale=1');
 }
 
+// The "sessions" folder, or null if nothing has been synced yet
 function sessionsFolder_() {
   var folderId = PropertiesService.getScriptProperties().getProperty('DRIVE_FOLDER_ID');
-  if (!folderId) throw new Error('DRIVE_FOLDER_ID script property is not set.');
+  if (!folderId) throw new Error('DRIVE_FOLDER_ID script property is not set (Project Settings > Script Properties).');
   var it = DriveApp.getFolderById(folderId).getFoldersByName('sessions');
-  if (!it.hasNext()) throw new Error('No "sessions" folder yet: nothing has been synced from the logger.');
-  return it.next();
+  return it.hasNext() ? it.next() : null;
 }
 
+// An empty index before anything has been synced, so the page shows its
+// "nothing synced yet" message rather than an error
 function readIndex_() {
-  var it = sessionsFolder_().getFilesByName('sessions-index.json');
+  var folder = sessionsFolder_();
+  if (!folder) return { sessions: {} };
+  var it = folder.getFilesByName('sessions-index.json');
   if (!it.hasNext()) return { sessions: {} };
   return JSON.parse(it.next().getBlob().getDataAsString());
 }

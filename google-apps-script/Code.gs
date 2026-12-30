@@ -137,26 +137,27 @@ function sessionFileName_(match) {
 // current is positive.
 
 function updateIndex_(root, id, match, file, added) {
-  var statsFolder = getOrCreateFolder_(root, STATS_FOLDER);
-  var statsName = id + '.json';
-  var it = statsFolder.getFilesByName(statsName);
-  var statsFile = it.hasNext() ? it.next() : null;
-  var st = null;
-  if (statsFile) {
-    try { st = JSON.parse(statsFile.getBlob().getDataAsString()); } catch (err) { st = null; }
-  }
-  if (!st) st = newStats_(id, match[3]);
-
+  var st = loadStats_(root, id) || newStats_(id, match[3]);
   foldRows_(st, added);
+  saveStatsAndIndex_(root, st, file);
+}
+
+function loadStats_(root, id) {
+  var it = getOrCreateFolder_(root, STATS_FOLDER).getFilesByName(id + '.json');
+  if (!it.hasNext()) return null;
+  try { return JSON.parse(it.next().getBlob().getDataAsString()); } catch (err) { return null; }
+}
+
+function saveStatsAndIndex_(root, st, file) {
   st.name = file.getName();
   st.fileId = file.getId();
   st.bytes = file.getSize();
   st.updated = new Date().toISOString();
-
-  var statsJson = JSON.stringify(st);
-  if (statsFile) statsFile.setContent(statsJson);
-  else statsFolder.createFile(statsName, statsJson, 'application/json');
-
+  var statsFolder = getOrCreateFolder_(root, STATS_FOLDER);
+  var it = statsFolder.getFilesByName(st.id + '.json');
+  var json = JSON.stringify(st);
+  if (it.hasNext()) it.next().setContent(json);
+  else statsFolder.createFile(st.id + '.json', json, 'application/json');
   writeIndexEntry_(root, summaryOf_(st));
 }
 
@@ -281,6 +282,183 @@ function writeIndexEntry_(root, entry) {
 
 function minOf_(a, b) { return (b === null || isNaN(b)) ? a : (a === null ? b : Math.min(a, b)); }
 function maxOf_(a, b) { return (b === null || isNaN(b)) ? a : (a === null ? b : Math.max(a, b)); }
+
+// --- One-off import of the old data.csv ---------------------------------------
+//
+// Firmware before v11 synced everything into one ever-growing data.csv. Run
+// importLegacyDataCsv() once from the Apps Script editor (pick it in the
+// function list, click Run) to split it into ride sessions, exactly as if
+// each had been synced from the logger: a file per ride under sessions/,
+// with health figures and index entries for the history page.
+//   - A gap of more than IMPORT_GAP_MINUTES between rows starts a new ride.
+//     Everything is filed as a ride (the old logs are all from riding).
+//   - Old firmware wrote each row ~30 times; exact repeats are dropped.
+//     Stray header lines and damaged rows (wrong number of cells) are skipped.
+//   - It reads data.csv a few MB at a time, so its size doesn't matter. Apps
+//     Script stops a run after 6 minutes, so the import saves its progress
+//     and schedules itself to carry on a minute later until it's finished —
+//     watch Executions (left sidebar) or check sessions/import-state.json.
+//     Running it again after it finishes does nothing.
+//   - resetLegacyImport() forgets the progress (it doesn't delete anything
+//     already imported) — only needed to start over.
+// data.csv itself is left untouched.
+
+var IMPORT_GAP_MINUTES = 10;
+var IMPORT_CHUNK_BYTES = 4 * 1024 * 1024;
+var IMPORT_RUN_MS = 4.5 * 60 * 1000; // stop well inside Apps Script's 6-minute limit
+var IMPORT_STATE_NAME = 'import-state.json';
+var IMPORT_SOURCE_NAME = 'data.csv';
+
+function importLegacyDataCsv() {
+  var started = Date.now();
+  deleteImportTriggers_();
+  var folderId = PropertiesService.getScriptProperties().getProperty('DRIVE_FOLDER_ID');
+  if (!folderId) throw new Error('DRIVE_FOLDER_ID script property is not set.');
+  var srcIt = DriveApp.getFolderById(folderId).getFilesByName(IMPORT_SOURCE_NAME);
+  if (!srcIt.hasNext()) { console.log('No ' + IMPORT_SOURCE_NAME + ' in the folder: nothing to import.'); return; }
+  var source = srcIt.next();
+  var size = source.getSize();
+  var root = sessionsRoot_();
+  var state = loadImportState_(root) || {
+    offset: 0, carry: '', lastLine: null, lastMs: null,
+    session: null, sessions: 0, rows: 0, repeats: 0, skipped: 0, done: false,
+  };
+  if (state.done) {
+    console.log('Already imported: ' + state.sessions + ' rides, ' + state.rows + ' rows. (resetLegacyImport() to start over.)');
+    return;
+  }
+
+  var pending = '';      // rows for the current session not yet written to Drive
+  var st = state.session ? loadStats_(root, state.session.id) : null;
+
+  // Writes what's pending for the current session and updates its figures
+  function flush() {
+    if (!state.session || !pending) return;
+    var match = SESSION_ID_PATTERN.exec(state.session.id);
+    var folder = getOrCreateFolder_(root, sessionMonthFolder_(match));
+    var name = sessionFileName_(match);
+    var it = folder.getFilesByName(name);
+    var file;
+    if (it.hasNext()) {
+      file = it.next();
+      file.setContent(file.getBlob().getDataAsString() + pending);
+    } else {
+      file = folder.createFile(name, csvHeader_(state.session.cells) + pending, 'text/csv');
+    }
+    foldRows_(st, pending);
+    saveStatsAndIndex_(root, st, file);
+    pending = '';
+  }
+
+  function startSession(ts, cells) {
+    flush();
+    // ID from the row's own timestamp digits: "2026-09-14 19:19:05" -> 20260914-191905
+    var id = ts.substring(0, 4) + ts.substring(5, 7) + ts.substring(8, 10) + '-' +
+      ts.substring(11, 13) + ts.substring(14, 16) + ts.substring(17, 19) + '-ride-' +
+      ('000' + (state.sessions % 65536).toString(16)).slice(-4);
+    state.session = { id: id, cells: cells };
+    st = loadStats_(root, id) || newStats_(id, 'ride');
+    state.sessions++;
+  }
+
+  while (state.offset < size && Date.now() - started < IMPORT_RUN_MS) {
+    var end = Math.min(state.offset + IMPORT_CHUNK_BYTES, size) - 1;
+    var text = state.carry + fetchRange_(source.getId(), state.offset, end);
+    state.offset = end + 1;
+    var lastNl = text.lastIndexOf('\n');
+    if (state.offset < size) {
+      state.carry = text.substring(lastNl + 1); // partial line: finish it next chunk
+      text = text.substring(0, lastNl + 1);
+    } else {
+      state.carry = '';
+    }
+    var lines = text.split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].replace(/\r$/, '');
+      if (!line) continue;
+      if (line.indexOf('timestamp') === 0) { state.skipped++; continue; }
+      if (line === state.lastLine) { state.repeats++; continue; }
+      var cols = line.split(',');
+      var ms = parseRowTime_(cols[0]);
+      if (ms === null || cols.length < 4) { state.skipped++; continue; }
+      var cells = 0;
+      for (var c = 3; c < cols.length && parseFloat(cols[c]) >= 1; c++) cells++;
+      if (!state.session || state.lastMs === null || ms - state.lastMs > IMPORT_GAP_MINUTES * 60000) {
+        startSession(cols[0], cells);
+      } else if (cells !== state.session.cells) {
+        state.skipped++; // damaged row
+        continue;
+      }
+      pending += line + '\n';
+      state.lastLine = line;
+      state.lastMs = ms;
+      state.rows++;
+    }
+    if (pending.length > 8 * 1024 * 1024) flush(); // keep memory in check on a very long ride
+  }
+
+  flush();
+  state.done = state.offset >= size;
+  saveImportState_(root, state);
+  var progress = Math.round(state.offset / size * 100);
+  if (state.done) {
+    console.log('Import finished: ' + state.sessions + ' rides, ' + state.rows + ' rows kept, ' +
+      state.repeats + ' repeated rows dropped, ' + state.skipped + ' skipped.');
+  } else {
+    ScriptApp.newTrigger('importLegacyDataCsv').timeBased().after(60 * 1000).create();
+    console.log('Imported ' + progress + '% so far (' + state.sessions + ' rides); continuing automatically in a minute.');
+  }
+}
+
+function resetLegacyImport() {
+  deleteImportTriggers_();
+  var it = sessionsRoot_().getFilesByName(IMPORT_STATE_NAME);
+  if (it.hasNext()) it.next().setTrashed(true);
+  console.log('Import progress forgotten. (Already-imported rides are still there; delete them from Drive and the index first if you want a clean re-import.)');
+}
+
+function deleteImportTriggers_() {
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'importLegacyDataCsv') ScriptApp.deleteTrigger(t);
+  });
+}
+
+// Bytes [start, end] of a Drive file, without loading the whole file
+function fetchRange_(fileId, start, end) {
+  var resp = UrlFetchApp.fetch('https://www.googleapis.com/drive/v3/files/' + fileId + '?alt=media', {
+    headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken(), Range: 'bytes=' + start + '-' + end },
+    muteHttpExceptions: true,
+  });
+  var code = resp.getResponseCode();
+  if (code !== 206 && code !== 200) throw new Error('Reading data.csv failed: HTTP ' + code + ' ' + resp.getContentText().substring(0, 200));
+  return resp.getContentText();
+}
+
+// "YYYY-MM-DD HH:MM:SS[.mmm]" -> milliseconds, ignoring time zones (only gaps matter)
+function parseRowTime_(ts) {
+  var m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?$/.exec(ts);
+  if (!m) return null;
+  return Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6], m[7] ? +m[7] : 0);
+}
+
+function csvHeader_(cells) {
+  var h = 'timestamp,packV,packI';
+  for (var i = 1; i <= cells; i++) h += ',cell' + i;
+  return h + '\n';
+}
+
+function loadImportState_(root) {
+  var it = root.getFilesByName(IMPORT_STATE_NAME);
+  if (!it.hasNext()) return null;
+  try { return JSON.parse(it.next().getBlob().getDataAsString()); } catch (err) { return null; }
+}
+
+function saveImportState_(root, state) {
+  var it = root.getFilesByName(IMPORT_STATE_NAME);
+  var json = JSON.stringify(state);
+  if (it.hasNext()) it.next().setContent(json);
+  else root.createFile(IMPORT_STATE_NAME, json, 'application/json');
+}
 
 // --- Legacy single-file uploads (firmware before v11) ------------------------
 
