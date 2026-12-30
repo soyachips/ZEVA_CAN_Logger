@@ -17,6 +17,8 @@
 #include <Preferences.h>
 #include <esp_task_wdt.h>
 #include <esp_system.h>
+#include <esp_sleep.h>
+#include <driver/rtc_io.h>
 
 #include "secrets.h"
 #include "chartjs_gz.h"
@@ -24,7 +26,7 @@
 // --- FIRMWARE VERSION ---
 // Bump on every OTA so the dashboard shows which image is actually running.
 // The build timestamp distinguishes rebuilds even if the version isn't bumped.
-static const char *FW_VERSION = "12";
+static const char *FW_VERSION = "13";
 static const char *FW_BUILD = __DATE__ " " __TIME__;
 
 // --- NETWORK CREDENTIAL MANAGEMENT ---
@@ -329,6 +331,15 @@ static bool haveBmsCellCounts = false;
 // EVMS-level values
 static int packVoltage = 0;     // raw ZEVA value in tenths of a volt
 static long packCurrent = 0;    // raw current in milliamps after offset correction
+
+// CAN activity, for deciding when the bike is off (see POWER: DEEP SLEEP)
+static bool canSeenSinceBoot = false;
+static uint32_t lastCanFrameMs = 0;
+
+// Survives deep sleep (not power loss): whether the clock was set before
+// sleeping. The RTC keeps time through deep sleep, so after waking the
+// clock is still good and logging can start straight away.
+RTC_DATA_ATTR static bool rtcClockValid = false;
 
 // EVMS state, from byte 0 of its 4 Hz Broadcast Status packet (ID 30, see
 // the ZEVA "CAN bus protocol for EVMS3" doc, rev 1.1): low 3 bits are the
@@ -1163,7 +1174,7 @@ static void homeWifiLoop() {
 			break;
 		case HOME_WIFI_NTP:
 			if (ntpSynced) {
-				timeSynced = true; // the next row logged starts a session if none is open
+				timeSynced = true; rtcClockValid = true; // the next row logged starts a session if none is open
 				homeWifiFinish("Clock set by NTP.");
 			} else if (millis() - homeWifiStepMs > HOME_WIFI_NTP_TIMEOUT_MS) {
 				homeWifiFinish("NTP timed out.");
@@ -1246,6 +1257,7 @@ static volatile uint16_t bleConnHandle = 0;
 static volatile uint16_t blePeerMtu = 23;
 static volatile bool bleLiveSubscribed = false;
 static volatile bool bleConnectEvent = false;
+static uint32_t bleConnectedSinceMs = 0; // loop() only
 static volatile bool bleDisconnectEvent = false;
 static volatile int bleAuthEvent = 0; // 1 = paired/encrypted, -1 = pairing failed
 
@@ -1592,19 +1604,25 @@ static void refreshSessionTotals(bool force) {
 	sessionTotals.valid = true;
 }
 
+static long sleepCountdownS(); // POWER: DEEP SLEEP, below
+static void enterDeepSleep(const char *why);
+
 static void bleUpdateStatus() {
 	refreshSessionTotals(false);
 	size_t fsFree = fsMounted ? LittleFS.totalBytes() - LittleFS.usedBytes() : 0;
+	long canAgo = canSeenSinceBoot ? (long)((millis() - lastCanFrameMs) / 1000) : -1;
 
 	// "sess" = session files on the logger; "file"/"synced" = their total
 	// size and how much of that is confirmed on Drive. ("gen" stays 0 so a
-	// page from before v11 just reports nothing to upload.)
-	char json[448];
+	// page from before v11 just reports nothing to upload.) "canAgo" =
+	// seconds since the last CAN frame (-1: none since boot); "sleepIn" =
+	// seconds until deep sleep (-1: not counting down).
+	char json[512];
 	int len = snprintf(json, sizeof(json),
 		"{\"fw\":\"%s\",\"ota\":\"%s\",\"time\":%s,\"now\":%ld,\"log\":%s,"
 		"\"gen\":0,\"sess\":%u,\"file\":%u,\"synced\":%u,\"fsFree\":%u,\"heap\":%u,\"minHeap\":%u,"
 		"\"up\":%lu,\"xfer\":%s,\"mtu\":%u,\"upd\":%u,\"evms\":%d,\"evmsErr\":%u,\"aux\":%u,"
-		"\"safe\":%s,\"fs\":%s}",
+		"\"safe\":%s,\"fs\":%s,\"canAgo\":%ld,\"sleepIn\":%ld}",
 		FW_VERSION, otaRunningStateName(), timeSynced ? "true" : "false",
 		(long)time(nullptr), logFile ? "true" : "false",
 		sessionTotals.count, (unsigned)sessionTotals.bytes, (unsigned)sessionTotals.synced, (unsigned)fsFree,
@@ -1612,7 +1630,7 @@ static void bleUpdateStatus() {
 		(unsigned long)(millis() / 1000), bleXfer.active ? "true" : "false",
 		(unsigned)blePeerMtu, (unsigned)bleOtaState,
 		evmsStatus() == EVMS_UNKNOWN ? -1 : (int)evmsStatus(), (unsigned)evmsError, (unsigned)evmsAuxVoltage,
-		safeMode ? "true" : "false", fsMounted ? "true" : "false");
+		safeMode ? "true" : "false", fsMounted ? "true" : "false", canAgo, sleepCountdownS());
 	if (len > 0 && len < (int)sizeof(json)) {
 		bleStatusChr->setValue((uint8_t *)json, (size_t)len);
 	}
@@ -1854,6 +1872,15 @@ static void bleHandleCommand(char source, const char *cmd) {
 			bleOtaEnd();
 		} else if (strcmp(cmd, "ota abort") == 0) {
 			bleOtaAbort("cancelled from the phone");
+		} else if (strcmp(cmd, "sleep") == 0) {
+			// For testing (e.g. measuring sleep power on the bench): sleep now.
+			// It wakes on CAN activity, or power-cycle it. Refused while new
+			// firmware is unconfirmed: waking would roll the update back.
+			if (otaPendingVerify) {
+				DebugLog.println("[Power] Sleep refused: new firmware isn't confirmed yet.");
+			} else {
+				enterDeepSleep("requested from the phone");
+			}
 		} else if (strcmp(cmd, "erase storage") == 0) {
 			// Way out of safe mode (or a damaged filesystem) without a cable:
 			// reformat the storage partition — every stored session is lost —
@@ -1883,7 +1910,7 @@ static void bleHandleCommand(char source, const char *cmd) {
 		}
 		struct timeval tv = { (time_t)epoch, 0 };
 		settimeofday(&tv, nullptr);
-		timeSynced = true; // the next row logged starts a session if none is open
+		timeSynced = true; rtcClockValid = true; // the next row logged starts a session if none is open
 		DebugLog.printf("[BLE] Clock set from phone (%lld).\n", epoch);
 	} else if (strcmp(cmd, "list") == 0) {
 		bleStartListStream();
@@ -1972,6 +1999,7 @@ static void bleLoop() {
 	if (bleConnectEvent) {
 		bleConnectEvent = false;
 		DebugLog.println("[BLE] Phone connected.");
+		bleConnectedSinceMs = millis();
 	}
 	if (bleDisconnectEvent) {
 		bleDisconnectEvent = false;
@@ -2025,9 +2053,91 @@ static void bleLoop() {
 	}
 }
 
+// --- POWER: DEEP SLEEP (for an always-on 12V supply) ---
+// On constant 12V the logger sleeps while the bike is off, so it doesn't
+// drain the battery, and its clock keeps running between rides and charges.
+//
+// It goes to sleep once CAN traffic has been seen and then stays silent for
+// SLEEP_AFTER_CAN_QUIET_MS (the bike is off, or a charge finished and the
+// EVMS went to sleep) — but not while new firmware is unconfirmed (waking is
+// a reset, which would roll it back), during a firmware update or a file
+// stream, in the first minute after starting, before the home WiFi check
+// has finished, or while the phone is connected (for up to
+// SLEEP_PHONE_GRACE_MS, so a sync after parking can finish).
+//
+// It wakes on CAN activity: the transceiver's RXD output (IO14, an RTC pin)
+// idles high (recessive) and goes low with the first dominant bit of any
+// frame — that needs the transceiver to stay powered while the ESP32
+// sleeps, which it is when the board itself is on constant 12V. CAN TXD
+// (IO12) is held high (recessive) through sleep so the logger can't disturb
+// the bus. With no CAN traffic since starting (e.g. on the bench) it never
+// sleeps; the Commit command "sleep" forces it, for testing.
+static const uint32_t SLEEP_AFTER_CAN_QUIET_MS = 120000;
+static const uint32_t SLEEP_PHONE_GRACE_MS = 600000;
+
+// Seconds until sleep, or -1 if something is keeping it awake
+static long sleepCountdownS() {
+	if (!canSeenSinceBoot || otaPendingVerify || bleOtaBusy() || bleXfer.active) return -1;
+	if (!bootMarkedComplete || homeWifiState != HOME_WIFI_DONE) return -1;
+	uint32_t quietMs = millis() - lastCanFrameMs;
+	long waitMs = (long)SLEEP_AFTER_CAN_QUIET_MS - (long)quietMs;
+	if (bleConnected) {
+		long phoneMs = (long)SLEEP_PHONE_GRACE_MS - (long)(millis() - bleConnectedSinceMs);
+		if (phoneMs > waitMs) waitMs = phoneMs;
+	}
+	return waitMs > 0 ? (waitMs + 999) / 1000 : 0;
+}
+
+static void enterDeepSleep(const char *why) {
+	DebugLog.printf("[Power] Going to deep sleep (%s); wakes on CAN activity.\n", why);
+	closeCurrentSession();           // flushes it; the next wake starts a new session
+	if (debugFile) debugFile.close();
+	if (fsMounted) LittleFS.end();
+	twai_stop();
+	twai_driver_uninstall();
+	WiFi.mode(WIFI_OFF);
+
+	// Hold CAN TXD recessive (high) so the transceiver can't drive the bus
+	rtc_gpio_init(CAN_TX_PIN);
+	rtc_gpio_set_direction(CAN_TX_PIN, RTC_GPIO_MODE_OUTPUT_ONLY);
+	rtc_gpio_set_level(CAN_TX_PIN, 1);
+	rtc_gpio_hold_en(CAN_TX_PIN);
+	// Wake when CAN RXD goes low (a frame on the bus); pulled up so it can't
+	// float low if the transceiver were ever unpowered
+	rtc_gpio_init(CAN_RX_PIN);
+	rtc_gpio_set_direction(CAN_RX_PIN, RTC_GPIO_MODE_INPUT_ONLY);
+	rtc_gpio_pullup_en(CAN_RX_PIN);
+	rtc_gpio_pulldown_dis(CAN_RX_PIN);
+	esp_sleep_enable_ext0_wakeup(CAN_RX_PIN, 0);
+
+	Serial.flush();
+	esp_deep_sleep_start();          // doesn't return: waking runs setup() again
+}
+
+// Call every loop()
+static void sleepLoop() {
+	if (sleepCountdownS() == 0) enterDeepSleep("no CAN traffic for 2 minutes");
+}
+
+// Call early in setup(): undo the sleep-time pin setup, and carry the clock over
+static void wakeFromSleep() {
+	esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+	if (cause == ESP_SLEEP_WAKEUP_UNDEFINED) {
+		rtcClockValid = false;       // power-on or reset: the RTC's time isn't real
+		return;
+	}
+	rtc_gpio_hold_dis(CAN_TX_PIN);
+	rtc_gpio_deinit(CAN_TX_PIN);
+	rtc_gpio_deinit(CAN_RX_PIN);
+	if (rtcClockValid) timeSynced = true;
+	Serial.printf("[Power] Woke from deep sleep (cause %d); clock %s.\n", (int)cause,
+		rtcClockValid ? "kept" : "not set");
+}
+
 void setup() {
 	Serial.begin(115200);
 	bootGuardBegin(); // the watchdog covers everything from here on
+	wakeFromSleep();  // releases the CAN pins held during sleep; keeps the clock
 	delay(100);
 	otaSafetyBegin(); // before anything that could hang, so the rollback deadline covers it
 
@@ -2270,6 +2380,8 @@ void loop() {
 	// 1. Continuous high-speed CAN packet processing
 	twai_message_t message;
 	if (twai_receive(&message, 0) == ESP_OK) {
+		canSeenSinceBoot = true;
+		lastCanFrameMs = millis();
 		if (message.extd) {
 			processBmsMessage(message.identifier, message.data, message.data_length_code);
 		}
@@ -2282,4 +2394,5 @@ void loop() {
 	ElegantOTA.loop();
 	otaSafetyLoop();
 	bleLoop();
+	sleepLoop();
 }

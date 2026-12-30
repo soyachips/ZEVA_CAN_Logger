@@ -109,7 +109,11 @@
       <dt>Storage free</dt><dd id="sFs">–</dd>
       <dt>Memory free</dt><dd id="sHeap">–</dd>
       <dt>Up for</dt><dd id="sUp">–</dd>
+      <dt>Sleep</dt><dd id="sSleep">–</dd>
     </dl>
+    <div class="row-buttons" id="sleepTestRow" style="margin-top:10px" hidden>
+      <button id="sleepBtn" class="secondary">Sleep now (test)</button>
+    </div>
   </section>
 
   <section class="card" id="dataCard" hidden>
@@ -433,6 +437,18 @@ function showStatus(s) {
   $('sFs').textContent = fmtBytes(s.fsFree);
   $('sHeap').textContent = `${Math.round(s.heap / 1024)} KB (lowest ${Math.round(s.minHeap / 1024)} KB)`;
   $('sUp').textContent = fmtDuration(s.up);
+  // Deep sleep (firmware v13+): see the README, "Power"
+  $('sleepTestRow').hidden = s.sleepIn === undefined;
+  if (s.sleepIn === undefined) {
+    $('sSleep').textContent = '–';
+  } else if (s.canAgo < 0) {
+    $('sSleep').textContent = 'Stays awake (no CAN traffic since starting)';
+  } else if (s.sleepIn >= 0) {
+    const m = Math.floor(s.sleepIn / 60), sec = s.sleepIn % 60;
+    $('sSleep').textContent = `Sleeps in ${m}:${String(sec).padStart(2, '0')} unless CAN traffic resumes`;
+  } else {
+    $('sSleep').textContent = s.canAgo <= 5 ? 'Awake (bike on)' : 'Awake';
+  }
 }
 
 // --- Live data ---
@@ -1128,6 +1144,27 @@ async function eraseStorage() {
   $('eraseBtn').textContent = 'Erase stored data and restart';
 }
 
+// --- Sleep test (firmware v13+) ---
+// Puts the logger into deep sleep now, e.g. to measure its sleep power on
+// the bench. It wakes on CAN traffic, or power-cycle it. Paired only.
+let sleepArmed = false;
+async function sleepNow() {
+  if (!sleepArmed) {
+    sleepArmed = true;
+    $('sleepBtn').textContent = 'Tap again to sleep';
+    setTimeout(() => { sleepArmed = false; $('sleepBtn').textContent = 'Sleep now (test)'; }, 5000);
+    return;
+  }
+  sleepArmed = false;
+  $('sleepBtn').textContent = 'Sleep now (test)';
+  try {
+    await sendCommit('sleep');
+    log('Logger going to sleep. It wakes on CAN traffic, or power-cycle it.');
+  } catch (e) {
+    log(`Sleep failed: ${errText(e)}`, true);
+  }
+}
+
 // --- Upload URL setting (kept in this phone's storage only) ---
 function normaliseUrl(raw) {
   let v = (raw || '').trim();
@@ -1209,6 +1246,7 @@ $('saveUrlBtn').addEventListener('click', saveUploadUrl);
 $('testUrlBtn').addEventListener('click', testUploadUrl);
 $('fwFile').addEventListener('change', onFirmwareChosen);
 $('eraseBtn').addEventListener('click', eraseStorage);
+$('sleepBtn').addEventListener('click', sleepNow);
 $('fwInstallBtn').addEventListener('click', installFirmware);
 
 $('uploadUrl').value = getUploadUrl();
