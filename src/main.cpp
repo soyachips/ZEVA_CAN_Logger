@@ -14,6 +14,8 @@
 #include <Update.h>
 #include <mbedtls/sha256.h>
 #include <Preferences.h>
+#include <esp_task_wdt.h>
+#include <esp_system.h>
 
 #include "secrets.h"
 #include "chartjs_gz.h"
@@ -21,7 +23,7 @@
 // --- FIRMWARE VERSION ---
 // Bump on every OTA so the dashboard shows which image is actually running.
 // The build timestamp distinguishes rebuilds even if the version isn't bumped.
-static const char *FW_VERSION = "11";
+static const char *FW_VERSION = "12";
 static const char *FW_BUILD = __DATE__ " " __TIME__;
 
 // --- NETWORK CREDENTIAL MANAGEMENT ---
@@ -406,7 +408,7 @@ static LogMode currentSessionMode = LOG_OFF;
 static int currentSessionCells = -1;
 static uint32_t lastFlashRowMs = 0;
 // Files written by firmware before v11: one /data.csv plus its sync offset
-// and ID. Moved into a session at boot (see migrateLegacyDataFile()).
+// and ID. No longer used: deleted shortly after boot (see removeLegacyDataFiles()).
 static const char *LEGACY_DATA_PATH = "/data.csv";
 static const char *LEGACY_OFFSET_PATH = "/data.offset";
 static const char *LEGACY_GEN_PATH = "/data.gen";
@@ -614,6 +616,73 @@ static void otaSafetyLoop() {
 	otaPendingVerify = false;
 }
 
+// --- BOOT WATCHDOG AND SAFE MODE ---
+// The rollback safety net above only protects an image until it's confirmed.
+// v11 showed the gap: it ran fine, was confirmed, then a later boot hung in
+// its storage code before WiFi or Bluetooth started — no radio, no way to
+// update, no rollback. So:
+//   - The main task (setup() and loop()) is watched by the task watchdog
+//     from the first line of setup(). Stuck for TASK_WDT_TIMEOUT_S, and the
+//     chip resets instead of hanging forever.
+//   - Resets caused by a watchdog or crash are counted in RTC memory, which
+//     survives resets but not power cuts (so ordinary key-off power loss
+//     never counts). After SAFE_MODE_AFTER_FAILED_BOOTS of them in a row,
+//     the logger starts in safe mode: storage is never touched, but WiFi
+//     and Bluetooth still start, so a firmware update — or "erase stored
+//     data" from the page — can always get in.
+//   - The count clears once a boot has run for BOOT_COMPLETE_MS.
+// Mounting or formatting storage can legitimately take a minute or more on
+// an 11.8 MB partition, so those get STORAGE_WDT_TIMEOUT_S instead.
+static const uint32_t TASK_WDT_TIMEOUT_S = 30;
+static const uint32_t STORAGE_WDT_TIMEOUT_S = 240;
+static const uint32_t BOOT_COMPLETE_MS = 60000;
+static const uint32_t SAFE_MODE_AFTER_FAILED_BOOTS = 3;
+static const uint32_t BOOT_FAIL_MAGIC = 0x5AFE0B07;
+RTC_NOINIT_ATTR static uint32_t bootFailMagic;
+RTC_NOINIT_ATTR static uint32_t bootFailCount;
+static bool safeMode = false;
+static bool bootMarkedComplete = false;
+
+static bool resetWasFailure(esp_reset_reason_t reason) {
+	return reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT
+		|| reason == ESP_RST_TASK_WDT || reason == ESP_RST_WDT;
+}
+
+// Call first thing in setup()
+static void bootGuardBegin() {
+	esp_reset_reason_t reason = esp_reset_reason();
+	if (bootFailMagic != BOOT_FAIL_MAGIC) { // first boot after power-on: RTC memory is random
+		bootFailMagic = BOOT_FAIL_MAGIC;
+		bootFailCount = 0;
+	}
+	bootFailCount = resetWasFailure(reason) ? bootFailCount + 1 : 0;
+	safeMode = bootFailCount >= SAFE_MODE_AFTER_FAILED_BOOTS;
+
+	esp_task_wdt_init(TASK_WDT_TIMEOUT_S, true); // reconfigures the already-running watchdog to reset on timeout
+	esp_task_wdt_add(nullptr);                   // watch this task (setup, then loop)
+	Serial.printf("[Boot] Reset reason %d, failed boots in a row: %u%s\n", (int)reason, (unsigned)bootFailCount,
+		safeMode ? " -> SAFE MODE (storage skipped)" : "");
+}
+
+static void feedWatchdog() {
+	esp_task_wdt_reset();
+}
+
+// For storage work that can legitimately take minutes; pass false to restore
+static void allowSlowStorageWork(bool slow) {
+	esp_task_wdt_init(slow ? STORAGE_WDT_TIMEOUT_S : TASK_WDT_TIMEOUT_S, true);
+	esp_task_wdt_reset();
+}
+
+// Call every loop()
+static void bootGuardLoop() {
+	esp_task_wdt_reset();
+	if (!bootMarkedComplete && millis() >= BOOT_COMPLETE_MS) {
+		bootMarkedComplete = true;
+		bootFailCount = 0;
+	}
+}
+
 static void writeLogHeader(File &file, int totalCellCount);
 static void bleAbortTransferIfSession(const char *id); // BLE section below
 
@@ -769,39 +838,20 @@ static void forEachSession(Fn fn) {
 	}
 }
 
-// At boot: move a /data.csv left by firmware before v11 into a session,
-// carrying over how much of it was already synced, so nothing is lost or
-// re-sent. Its ID sorts before every dated session.
-static void migrateLegacyDataFile() {
-	if (!LittleFS.exists(LEGACY_DATA_PATH)) return;
-	LittleFS.mkdir(SESSION_DIR);
-	size_t synced = 0;
-	if (LittleFS.exists(LEGACY_OFFSET_PATH)) {
-		File f = LittleFS.open(LEGACY_OFFSET_PATH, FILE_READ);
-		if (f) {
-			char buf[16] = {0};
-			size_t n = f.read((uint8_t *)buf, sizeof(buf) - 1);
-			f.close();
-			buf[n] = '\0';
-			long v = atol(buf);
-			synced = v > 0 ? (size_t)v : 0;
+// Deletes the single /data.csv (and its offset and ID files) left by
+// firmware before v11. Older data isn't kept: only the per-session history
+// from v11 on matters. Runs from storageMaintenance(), not during boot.
+static void removeLegacyDataFiles() {
+	const char *paths[] = { LEGACY_DATA_PATH, LEGACY_OFFSET_PATH, LEGACY_GEN_PATH };
+	for (const char *p : paths) {
+		if (LittleFS.exists(p)) {
+			LittleFS.remove(p);
+			DebugLog.printf("[Sessions] Removed old %s.\n", p);
 		}
 	}
-	char id[SESSION_ID_MAX];
-	snprintf(id, sizeof(id), "00000000-000000-legacy-%04x", (unsigned)(esp_random() & 0xFFFF));
-	char path[64];
-	sessionCsvPath(id, path, sizeof(path));
-	if (!LittleFS.rename(LEGACY_DATA_PATH, path)) {
-		DebugLog.println("[Sessions] Couldn't migrate the old data file; leaving it in place.");
-		return;
-	}
-	if (synced) writeSessionOffset(id, synced);
-	if (LittleFS.exists(LEGACY_OFFSET_PATH)) LittleFS.remove(LEGACY_OFFSET_PATH);
-	if (LittleFS.exists(LEGACY_GEN_PATH)) LittleFS.remove(LEGACY_GEN_PATH);
-	DebugLog.printf("[Sessions] Moved the old data file into session %s (%u bytes already synced).\n", id, (unsigned)synced);
 }
 
-// At boot: delete sessions that are already fully synced, plus stray sidecar
+// Shortly after boot: delete sessions that are already fully synced, plus stray sidecar
 // files whose session is gone.
 static void cleanUpSessions() {
 	char done[16][SESSION_ID_MAX];
@@ -1478,12 +1528,15 @@ static void bleSendLive() {
 // Session totals for Status, refreshed every few seconds (walking the
 // directory and reading each offset every second would be wasteful)
 static struct { uint32_t atMs; bool valid; unsigned count; size_t bytes; size_t synced; } sessionTotals;
+// Set once storageMaintenance() has run after boot: nothing walks the
+// session directory before then, so boot itself does minimal storage work.
+static bool storageReady = false;
 
 static void refreshSessionTotals(bool force) {
-	if (!force && sessionTotals.valid && millis() - sessionTotals.atMs < 5000) return;
+	if (!force && sessionTotals.valid && millis() - sessionTotals.atMs < 10000) return;
 	unsigned count = 0;
 	size_t bytes = 0, synced = 0;
-	if (fsMounted) {
+	if (fsMounted && storageReady) {
 		forEachSession([&](const char *id, size_t size, size_t done) {
 			count++;
 			bytes += size;
@@ -1504,18 +1557,20 @@ static void bleUpdateStatus() {
 	// "sess" = session files on the logger; "file"/"synced" = their total
 	// size and how much of that is confirmed on Drive. ("gen" stays 0 so a
 	// page from before v11 just reports nothing to upload.)
-	char json[384];
+	char json[448];
 	int len = snprintf(json, sizeof(json),
 		"{\"fw\":\"%s\",\"ota\":\"%s\",\"time\":%s,\"now\":%ld,\"log\":%s,"
 		"\"gen\":0,\"sess\":%u,\"file\":%u,\"synced\":%u,\"fsFree\":%u,\"heap\":%u,\"minHeap\":%u,"
-		"\"up\":%lu,\"xfer\":%s,\"mtu\":%u,\"upd\":%u,\"evms\":%d,\"evmsErr\":%u,\"aux\":%u}",
+		"\"up\":%lu,\"xfer\":%s,\"mtu\":%u,\"upd\":%u,\"evms\":%d,\"evmsErr\":%u,\"aux\":%u,"
+		"\"safe\":%s,\"fs\":%s}",
 		FW_VERSION, otaRunningStateName(), timeSynced ? "true" : "false",
 		(long)time(nullptr), logFile ? "true" : "false",
 		sessionTotals.count, (unsigned)sessionTotals.bytes, (unsigned)sessionTotals.synced, (unsigned)fsFree,
 		(unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
 		(unsigned long)(millis() / 1000), bleXfer.active ? "true" : "false",
 		(unsigned)blePeerMtu, (unsigned)bleOtaState,
-		evmsStatus() == EVMS_UNKNOWN ? -1 : (int)evmsStatus(), (unsigned)evmsError, (unsigned)evmsAuxVoltage);
+		evmsStatus() == EVMS_UNKNOWN ? -1 : (int)evmsStatus(), (unsigned)evmsError, (unsigned)evmsAuxVoltage,
+		safeMode ? "true" : "false", fsMounted ? "true" : "false");
 	if (len > 0 && len < (int)sizeof(json)) {
 		bleStatusChr->setValue((uint8_t *)json, (size_t)len);
 	}
@@ -1757,6 +1812,21 @@ static void bleHandleCommand(char source, const char *cmd) {
 			bleOtaEnd();
 		} else if (strcmp(cmd, "ota abort") == 0) {
 			bleOtaAbort("cancelled from the phone");
+		} else if (strcmp(cmd, "erase storage") == 0) {
+			// Way out of safe mode (or a damaged filesystem) without a cable:
+			// reformat the storage partition — every stored session is lost —
+			// and restart. Formatting the whole partition can take minutes.
+			DebugLog.println("[BLE] Erasing all stored data on request, then restarting.");
+			bleAbortTransfer();
+			if (logFile) logFile.close();
+			currentSessionId[0] = '\0';
+			if (fsMounted) LittleFS.end();
+			fsMounted = false;
+			allowSlowStorageWork(true);
+			bool ok = LittleFS.format();
+			Serial.printf("[BLE] Storage erase %s.\n", ok ? "done" : "FAILED");
+			delay(300);
+			ESP.restart(); // a software reset: doesn't count towards safe mode
 		} else {
 			DebugLog.printf("[BLE] Unknown commit command: %s\n", cmd);
 		}
@@ -1915,6 +1985,7 @@ static void bleLoop() {
 
 void setup() {
 	Serial.begin(115200);
+	bootGuardBegin(); // the watchdog covers everything from here on
 	delay(1000);
 	otaSafetyBegin(); // before anything that could hang, so the rollback deadline covers it
 
@@ -1924,52 +1995,62 @@ void setup() {
 
 	// Mount flash storage and the debug log first, before any WiFi activity,
 	// so the boot/connectivity sequence below gets captured to /log.txt even
-	// with no serial monitor attached. formatOnFail=true: a fresh board's
-	// partition is blank and needs formatting on first boot.
-	if (!LittleFS.begin(true)) {
-		Serial.println("Flash filesystem mount failed. Check the partition table includes a 'spiffs' data partition.");
+	// with no serial monitor attached. formatOnFail=true: a fresh (or erased)
+	// partition is blank and needs formatting, which can take a minute or
+	// more — hence the longer watchdog allowance. Nothing else touches
+	// storage during boot: cleanup runs shortly after (storageMaintenance()).
+	// In safe mode storage isn't touched at all (see BOOT WATCHDOG AND SAFE MODE).
+	if (safeMode) {
+		DebugLog.println("SAFE MODE: the last few startups failed, so storage is skipped and logging is off. Install a fix, or erase stored data from the page.");
 	} else {
-		fsMounted = true;
-		Serial.printf("Flash filesystem mounted (%u of %u bytes used).\n", (unsigned)LittleFS.usedBytes(), (unsigned)LittleFS.totalBytes());
-		if (!openDebugLogFile()) {
-			if (DEBUG_LOG_ENABLED) {
-				Serial.println("Failed to open debug log file; continuing with Serial only.");
-			} else {
-				Serial.println("Debugging turned off.");
+		allowSlowStorageWork(true);
+		if (!LittleFS.begin(true)) {
+			Serial.println("Flash filesystem mount failed. Check the partition table includes a 'spiffs' data partition.");
+		} else {
+			fsMounted = true;
+			Serial.printf("Flash filesystem mounted (%u of %u bytes used).\n", (unsigned)LittleFS.usedBytes(), (unsigned)LittleFS.totalBytes());
+			if (!openDebugLogFile()) {
+				if (DEBUG_LOG_ENABLED) {
+					Serial.println("Failed to open debug log file; continuing with Serial only.");
+				} else {
+					Serial.println("Debugging turned off.");
+				}
 			}
 		}
-		migrateLegacyDataFile();
-		cleanUpSessions();
+		allowSlowStorageWork(false);
 	}
 
-	WiFi.mode(WIFI_STA);
+	// 0. If home WiFi is in range, connect briefly just to set the clock by
+	// NTP. Skipped in safe mode, to get Bluetooth and the access point up
+	// as soon as possible.
+	if (!safeMode) {
+		WiFi.mode(WIFI_STA);
+		DebugLog.print("Checking for Home Wi-Fi (10s timeout)");
+		WiFi.begin(home_ssid, home_password);
 
-	// 0. If we're already in range of home Wi-Fi (e.g. starting the ride from
-	// home), connect briefly just to sync the clock before the data file for
-	// this session gets named further down.
-	DebugLog.print("Checking for Home Wi-Fi (10s timeout)");
-	WiFi.begin(home_ssid, home_password);
+		int homeAttemptCounter = 0;
+		while (WiFi.status() != WL_CONNECTED && homeAttemptCounter < 20) {
+			delay(500);
+			feedWatchdog();
+			DebugLog.print(".");
+			homeAttemptCounter++;
+		}
 
-	int homeAttemptCounter = 0;
-	while (WiFi.status() != WL_CONNECTED && homeAttemptCounter < 20) {
-		delay(500);
-		DebugLog.print(".");
-		homeAttemptCounter++;
+		if (WiFi.status() == WL_CONNECTED) {
+			DebugLog.println("\nHome Wi-Fi found.");
+			delay(WIFI_SETTLE_DELAY_MS); // let association/DHCP traffic settle
+			timeSynced = syncTimeFromNTP();
+			WiFi.disconnect();
+			delay(200);
+		} else {
+			DebugLog.println("\nHome Wi-Fi not found at boot.");
+		}
+		feedWatchdog();
 	}
 
-	if (WiFi.status() == WL_CONNECTED) {
-		DebugLog.println("\nHome Wi-Fi found.");
-		delay(WIFI_SETTLE_DELAY_MS); // let association/DHCP traffic settle
-		timeSynced = syncTimeFromNTP();
-		WiFi.disconnect();
-		delay(200);
-	} else {
-		DebugLog.println("\nHome Wi-Fi not found at boot.");
-	}
-
-	// 1. Host our own access point for the dashboard and OTA updates. It stays
-	// up from here on, except while an idle sync has the radio on home WiFi.
+	// 1. Host our own access point for the dashboard and WiFi OTA updates
 	startAccessPoint();
+	feedWatchdog();
 
 	// 2. Mount local system web routes
 	server.on("/", HTTP_GET, [](){
@@ -2048,11 +2129,32 @@ void setup() {
 	}
 
 	memset(bmsModules, 0, sizeof(bmsModules));
+	feedWatchdog();
 
 	bleBegin();
+	feedWatchdog();
 
 	Serial.printf("[Heap] End of setup — free: %u, largest block: %u\n",
 		(unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+}
+
+// Storage housekeeping, run once STORAGE_MAINTENANCE_DELAY_MS after boot
+// rather than during it: the radios are already up by then, and the
+// watchdog still covers it (a hang here resets the chip and counts towards
+// safe mode). Deletes old pre-v11 files and fully synced sessions.
+static const uint32_t STORAGE_MAINTENANCE_DELAY_MS = 10000;
+
+static void storageMaintenance() {
+	static bool done = false;
+	if (done || !fsMounted || millis() < STORAGE_MAINTENANCE_DELAY_MS) return;
+	done = true;
+	removeLegacyDataFiles();
+	feedWatchdog();
+	cleanUpSessions();
+	feedWatchdog();
+	storageReady = true;
+	refreshSessionTotals(true);
+	DebugLog.printf("[Sessions] Storage ready: %u session(s), %u bytes.\n", sessionTotals.count, (unsigned)sessionTotals.bytes);
 }
 
 
@@ -2152,6 +2254,9 @@ void processBmsMessage(uint32_t packetId, const uint8_t data[8], size_t length) 
 // Bluetooth replaces it.)
 
 void loop() {
+	bootGuardLoop(); // feeds the watchdog; clears the failed-boot count once this boot has run a minute
+	storageMaintenance();
+
 	// 1. Continuous high-speed CAN packet processing
 	twai_message_t message;
 	if (twai_receive(&message, 0) == ESP_OK) {

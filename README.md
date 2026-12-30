@@ -11,6 +11,7 @@ An ESP32-S3-based logger for ZEVA BMS CAN data. It listens for ZEVA BMS and EVMS
 - advertises a Bluetooth LE service (`ZEVA CAN`) for the phone page; syncing and firmware updates need a passkey-paired link — see [Bluetooth (BLE) interface](#bluetooth-ble-interface)
 - hosts a WiFi access point (`ZEVA CAN`, device at `10.1.1.1`) serving a live dashboard plus firmware OTA updates at `/update` via ElegantOTA — see [Flashing firmware over WiFi](#flashing-firmware-over-wifi-ota)
 - every firmware update, over Bluetooth or WiFi, rolls back automatically if the new image isn't confirmed — see [Automatic rollback](#automatic-rollback-ota-safety-net)
+- a watchdog resets the logger if it ever gets stuck, and after 3 failed startups in a row it starts in **safe mode** (storage skipped, Bluetooth and WiFi up) so it can always be updated or have its storage erased from the page — see [Safe mode](#boot-watchdog-and-safe-mode)
 - can optionally mirror boot/connectivity events (not raw telemetry) to a `/log.txt` debug file in flash — off by default, see [Debug/event log](#debugevent-log-logtxt)
 
 Firmware before v11 also synced to Drive by itself over home WiFi when the bike sat idle at home. That was removed in v11: the phone page replaces it.
@@ -69,11 +70,13 @@ To deploy it the first time:
 **To update it after `Code.gs` changes** (keeping the same URL): paste in the new code, then **Deploy > Manage deployments**, edit (pencil) the existing deployment, choose **Version: New version**, and **Deploy**. The page's **Test connection** then reports the script version.
 
 ## Boot sequence
-1. Mount flash; move any `/data.csv` left by firmware before v11 into a session (see [Session files](#session-files)); delete sessions that are already fully synced.
-2. Try connecting to home WiFi (≤10s). If found, set the clock via NTP, then disconnect.
-3. Start the `ZEVA CAN` access point at `10.1.1.1` and the web dashboard + WiFi OTA server.
-4. Initialize CAN.
-5. Start Bluetooth advertising.
+1. Start the boot watchdog and decide whether this is a [safe-mode](#boot-watchdog-and-safe-mode) boot.
+2. Mount flash (skipped in safe mode). Nothing else touches storage during boot.
+3. Try connecting to home WiFi (≤10s). If found, set the clock via NTP, then disconnect. (Skipped in safe mode.)
+4. Start the `ZEVA CAN` access point at `10.1.1.1` and the web dashboard + WiFi OTA server.
+5. Initialize CAN.
+6. Start Bluetooth advertising.
+7. About 10 s later, from `loop()`: storage housekeeping — delete pre-v11 files and sessions that are already fully synced.
 
 If home WiFi isn't in range at boot, the clock stays unset until the phone page connects and sends the time. Until then nothing is written to flash — CAN data still prints to Serial — since row timestamps and session names are wall-clock based. The first row after the clock is set starts a new session.
 
@@ -97,7 +100,7 @@ Each ride and each charge is its own file in `/sessions/` on the logger, named b
 
 Each session has a sidecar `<id>.off` file recording how many of its bytes the phone has confirmed are on Drive. It's written to a temporary file and renamed into place, so a power cut can never lose or corrupt it. A finished session is deleted once all of it is confirmed; the current one keeps growing and is synced as it goes.
 
-A `/data.csv` left by firmware before v11 (plus its `/data.offset` and `/data.gen`) is moved into a session called `00000000-000000-legacy-xxxx` at boot, keeping its sync progress, so nothing is lost or re-sent; it lands on Drive under `sessions/legacy/`.
+From v12, a `/data.csv` left by firmware before v11 (plus its `/data.offset` and `/data.gen`) is simply deleted shortly after boot — only the per-session history matters. (v11 moved it into a `00000000-000000-legacy-xxxx` session instead; the page and Drive script still understand that name, filed under `sessions/legacy/`.)
 
 ### CSV format
 ```
@@ -129,11 +132,11 @@ Service `e7a10000-3c5b-4f8e-9d21-6b0f2a9c4d17`; all characteristic UUIDs share t
 
 | Characteristic | UUID | Properties | Contents |
 |---|---|---|---|
-| Status | `e7a10001-…` | read | JSON, refreshed every second: `fw`, `ota` (OTA state), `time` (clock set?), `now` (Unix time), `log` (a session file open?), `sess` (session files stored), `file` (their total size), `synced` (how much of that is confirmed on Drive), `fsFree`, `heap`, `minHeap`, `up` (seconds), `xfer` (stream running?), `mtu`, `upd` (firmware-update state), `evms` (EVMS state: 0 Idle, 1 Precharging, 2 Running, 3 Charging, 4 Stopped, 5 Setup, −1 no EVMS status for 3 s), `evmsErr` (EVMS error code, 0 = none) and `aux` (12V battery, 0.1 V). `gen` is always 0 from v11 (it was the single data file's ID before) |
+| Status | `e7a10001-…` | read | JSON, refreshed every second: `fw`, `ota` (OTA state), `safe` (safe mode, v12+), `fs` (storage mounted, v12+), `time` (clock set?), `now` (Unix time), `log` (a session file open?), `sess` (session files stored), `file` (their total size), `synced` (how much of that is confirmed on Drive), `fsFree`, `heap`, `minHeap`, `up` (seconds), `xfer` (stream running?), `mtu`, `upd` (firmware-update state), `evms` (EVMS state: 0 Idle, 1 Precharging, 2 Running, 3 Charging, 4 Stopped, 5 Setup, −1 no EVMS status for 3 s), `evmsErr` (EVMS error code, 0 = none) and `aux` (12V battery, 0.1 V). `gen` is always 0 from v11 (it was the single data file's ID before) |
 | Control | `e7a10002-…` | write | UTF-8 text commands: `time <unix seconds UTC>` sets the clock; `list` streams the session list on Data, one `<id>,<size>,<synced>,<1 if current>` line per session; `get <session id> <offset>` streams that session from the offset to its current size (refused — aborted — if there's no such session); `stop` cancels a stream |
 | Data | `e7a10003-…` | notify | Stream packets: 4-byte little-endian offset, then the bytes at that offset. A packet with no bytes and offset equal to the total size marks the end; offset `0xFFFFFFFF` means the stream was aborted (phone disconnected, no such session, or the session was deleted meanwhile) |
 | Live | `e7a10004-…` | notify | One pack snapshot per second while subscribed, split across packets as `[frame#][part][part count]` + a slice of `[u16 packV in 0.1 V][i32 packI in mA][u16 cell count][u16 cell mV …]`, all little-endian. Lossy: a frame that can't be fully sent is dropped |
-| Commit | `e7a10005-…` | write, **paired only** | UTF-8 text: `pair` (no-op, used to trigger pairing up front; also confirms a `pending-verify` firmware image); `ack <session id> <offset>` — everything before `offset` of that session is safely on Drive: moves its offset forward (never back), and deletes a finished session once all of it is confirmed. Also `ota begin <size> <sha256 hex>`, `ota end`, `ota abort` (see Firmware update over Bluetooth). Requires an encrypted, passkey-authenticated (bonded) link, enforced by NimBLE |
+| Commit | `e7a10005-…` | write, **paired only** | UTF-8 text: `pair` (no-op, used to trigger pairing up front; also confirms a `pending-verify` firmware image); `ack <session id> <offset>` — everything before `offset` of that session is safely on Drive: moves its offset forward (never back), and deletes a finished session once all of it is confirmed. Also `ota begin <size> <sha256 hex>`, `ota end`, `ota abort` (see Firmware update over Bluetooth), and `erase storage` (v12+: reformat storage and restart, see [Safe mode](#boot-watchdog-and-safe-mode)). Requires an encrypted, passkey-authenticated (bonded) link, enforced by NimBLE |
 | OTA | `e7a10006-…` | write, write without response (**paired only**), notify | Firmware image packets `[u32 offset][bytes]`. Notifies progress `[u32 bytes received][u8 state][u8 error][u32 end of last packet seen]`: state 0 idle, 1 receiving, 2 verifying, 3 installed (restarting), 4 failed |
 
 A stream covers a session as it was when `get` arrived; rows logged meanwhile can be fetched with another `get` from where it ended. Because the commands are plain text, the protocol can be poked at with a generic BLE app such as **nRF Connect**.
@@ -191,7 +194,20 @@ The dashboard also has a **Reboot Logger** button (tap twice; `POST /reboot`).
 
 This was verified on the real board: v1 → v2 flipped `app0` → `app1` and confirmed, and a test build that never confirmed itself (`OTA_TEST_NEVER_CONFIRM = true`) went back to v2 on reboot. Keep `OTA_TEST_NEVER_CONFIRM = false` in normal builds.
 
-**Every future build must keep the safety block** (`verifyRollbackLater()`, `otaSafetyBegin()` / `otaSafetyLoop()`, the `otaNoteClientSeen()` calls in the dashboard handlers and the Bluetooth `pair` command), or the image *after* it loses this protection. It can't catch an image that runs and confirms itself but breaks something later, and partition-table changes still can't be done over OTA.
+**Every future build must keep the safety block** (`verifyRollbackLater()`, `otaSafetyBegin()` / `otaSafetyLoop()`, the `otaNoteClientSeen()` calls in the dashboard handlers and the Bluetooth `pair` command), or the image *after* it loses this protection. On its own it can't catch an image that runs and confirms itself but breaks later — that's what safe mode (below) is for — and partition-table changes still can't be done over OTA.
+
+### Boot watchdog and safe mode
+Rollback only protects an image until it's confirmed. Firmware v11 found the gap: it ran fine and was confirmed, then a later startup got stuck in its storage code before WiFi or Bluetooth started — no radio, no way to update, no rollback (the board drew a steady 0.15 W instead of ~0.5 W). From v12:
+- **The main task is watched by the task watchdog** from the first line of `setup()`, through every `loop()`. If it's stuck for 30 s (`TASK_WDT_TIMEOUT_S`) the chip resets instead of hanging forever. Mounting or formatting storage gets 240 s (`STORAGE_WDT_TIMEOUT_S`), since formatting the 11.8 MB partition can legitimately take a minute or more.
+- **Resets caused by a watchdog or crash are counted** in RTC memory, which survives resets but not power cuts — so ordinary key-off power loss never counts. After 3 in a row (`SAFE_MODE_AFTER_FAILED_BOOTS`), the logger **starts in safe mode**: storage isn't touched at all (nothing is logged), home WiFi is skipped, but the access point and Bluetooth start, so a firmware update can always get in. The count clears once a startup has run for a minute.
+- **The page shows a safe-mode banner** with **Erase stored data and restart** (two taps, paired only): it reformats the storage partition (every stored session is lost) and restarts — a way out of a damaged filesystem without a cable. Over Bluetooth it's Commit `erase storage`.
+- Storage housekeeping that used to run during boot now runs 10 s after it, under the watchdog.
+
+### Recovery over serial (USB-to-serial adapter)
+Needed only when neither Bluetooth nor the access point comes up at all (as with v11 before safe mode existed). Use a 3.3V adapter (CP2102, CH340): adapter TX → board RX0, adapter RX → board TX0, GND → GND; power the board as usual.
+1. **See where it stops**: `pio device monitor -p COMx -b 115200`, then reset the board (EN). The boot log shows each step.
+2. **Erase stored data** (optional; all sessions are lost): `pio pkg exec -p tool-esptoolpy -- esptool.py --chip esp32s3 --port COMx erase_region 0x410000 0xBE0000` (the `spiffs` partition from `partitions.csv`). The next boot formats it.
+3. **Flash firmware**: `pio run -e esp32s3 -t upload --upload-port COMx`, using the BOOT/EN sequence from [Setup](#setup) if it doesn't connect. This also resets which OTA slot boots.
 
 ## Debug/event log (`/log.txt`)
 A single evergreen text file in flash storage that mirrors boot, WiFi/NTP, session and Bluetooth events (not raw telemetry) with a timestamp on each line — useful for figuring out what happened on a run with no serial monitor attached. It's opened before any WiFi activity, so it captures the whole boot sequence, including cases where NTP never syncs. Each line is prefixed `[YYYY-MM-DD HH:MM:SS]` once the clock is set, or `[boot+Nms]` before that. It is never rotated or purged.
@@ -204,4 +220,5 @@ A single evergreen text file in flash storage that mirrors boot, WiFi/NTP, sessi
 - The access point is always on, which adds roughly 100 mA of draw compared with the radio being off.
 - Flash storage is limited to about 11.8 MB. If rides go unsynced for long enough, logging pauses once storage is full and those rows are lost.
 - With power from the EVMS's switched 12V, every key-on is a fresh boot with no clock: rows are only logged once home WiFi (at boot) or the phone page sets it.
-- Session files and the Bluetooth sync of real rows are still to be checked on the bike (verified in simulation and on the bench).
+- Session files and the Bluetooth sync of real rows are still to be checked on the bike (verified in simulation).
+- v11 hung at startup on the real board after running fine at first; the exact cause hasn't been confirmed yet (it needs the serial boot log). v12 adds the boot watchdog and safe mode so that kind of failure can't leave the board unreachable again, and does no storage housekeeping during boot.

@@ -89,6 +89,13 @@
     Your iPhone is using an out-of-date list of this logger's features, so some buttons are missing. In <b>Settings &gt; Bluetooth</b>, tap ⓘ next to <b>ZEVA CAN</b>, choose <b>Forget This Device</b>, then tap Reconnect here. You'll be asked for the passkey again the next time you sync.
   </div>
 
+  <div class="banner" id="safeModeBanner" hidden>
+    <b>Safe mode.</b> The logger's last few startups failed, so it started without touching its storage — nothing is being logged. Install a firmware fix below, or erase all stored data (rides and charges not yet on Drive are lost) and restart.
+    <div class="row-buttons" style="margin-top:10px">
+      <button id="eraseBtn" class="secondary">Erase stored data and restart</button>
+    </div>
+  </div>
+
   <section class="card" id="statusCard" hidden>
     <h2>Status</h2>
     <dl>
@@ -345,7 +352,10 @@ function setConn(state, label) {
   $('disconnectBtn').hidden = !on;
   $('setTimeBtn').hidden = !on;
   $('connectHint').hidden = on;
-  if (!on) $('staleGatt').hidden = true;
+  if (!on) {
+    $('staleGatt').hidden = true;
+    $('safeModeBanner').hidden = true;
+  }
   $('statusCard').hidden = !on;
   $('liveCard').hidden = !on;
   $('dataCard').hidden = !on;
@@ -409,7 +419,9 @@ function showStatus(s) {
   } else {
     $('sClock').textContent = 'Not set';
   }
-  $('sLog').textContent = s.log ? 'On (file open)'
+  $('safeModeBanner').hidden = !s.safe;
+  $('sLog').textContent = s.safe ? 'Off (safe mode)'
+    : s.log ? 'On (file open)'
     : s.time ? 'Ready (starts with the next row)' : 'Off until the clock is set';
   if (s.sess !== undefined) {
     $('sFile').textContent = s.sess ? `${s.sess} ride/charge file${s.sess === 1 ? '' : 's'} · ${fmtBytes(s.file)}` : 'Nothing';
@@ -855,7 +867,9 @@ async function syncSession(baseUrl, s, doneSoFar, total) {
 }
 
 function autoSyncTick() {
-  if (!$('autoSync').checked || busy || !isConnected() || !getUploadUrl()) return;
+  // Not during a firmware update, including the restart and reconnect after
+  // it, when the freshly booted logger's link may not be encrypted yet
+  if (!$('autoSync').checked || busy || fwBusy || !isConnected() || !getUploadUrl()) return;
   if (!lastStatus || (parseInt(lastStatus.fw, 10) || 0) < 11) return;
   if (Date.now() - lastSyncAt < AUTO_SYNC_MS) return;
   syncToDrive(true);
@@ -1090,6 +1104,30 @@ async function reconnectAfterRestart() {
   showFwResult(`Reconnected to v${s ? s.fw : '?'}, but it hasn't confirmed yet (${s ? s.ota : 'unknown'}). Keep the page connected for a minute, or check the Status card.`, 'warn');
 }
 
+// --- Safe mode: erase stored data (firmware v12+) ---
+// Reformats the logger's storage partition and restarts it. Used to get out
+// of safe mode when stored data is what's making startup fail. Paired only.
+let eraseArmed = false;
+async function eraseStorage() {
+  if (!eraseArmed) {
+    eraseArmed = true;
+    $('eraseBtn').textContent = 'Tap again: erase everything stored';
+    setTimeout(() => { eraseArmed = false; $('eraseBtn').textContent = 'Erase stored data and restart'; }, 5000);
+    return;
+  }
+  eraseArmed = false;
+  $('eraseBtn').disabled = true;
+  $('eraseBtn').textContent = 'Erasing…';
+  try {
+    await sendCommit('erase storage');
+    log('Erasing stored data; the logger restarts when done (can take a couple of minutes). Then tap Reconnect.');
+  } catch (e) {
+    log(`Erase failed: ${errText(e)}`, true);
+  }
+  $('eraseBtn').disabled = false;
+  $('eraseBtn').textContent = 'Erase stored data and restart';
+}
+
 // --- Upload URL setting (kept in this phone's storage only) ---
 function normaliseUrl(raw) {
   let v = (raw || '').trim();
@@ -1170,6 +1208,7 @@ setInterval(autoSyncTick, 5000);
 $('saveUrlBtn').addEventListener('click', saveUploadUrl);
 $('testUrlBtn').addEventListener('click', testUploadUrl);
 $('fwFile').addEventListener('change', onFirmwareChosen);
+$('eraseBtn').addEventListener('click', eraseStorage);
 $('fwInstallBtn').addEventListener('click', installFirmware);
 
 $('uploadUrl').value = getUploadUrl();
