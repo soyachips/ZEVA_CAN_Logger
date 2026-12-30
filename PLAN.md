@@ -39,6 +39,46 @@ v11 ran fine and was confirmed, then hung at startup before WiFi or Bluetooth ca
 - [ ] **Remove the demo data when finished testing**: run `removeDemoData()` in the CAN Logger project
 - [ ] Tune the history page's *Watch* / *Replace soon* thresholds once real history builds up
 
+## Architecture improvements
+From the 31 Dec 2026 design review, in suggested order. The goal behind all of them: the long-term per-cell health history, with firmware that's simpler and can't leave the board unreachable.
+
+**1. Find the v11 root cause** (with the recovery above)
+- [ ] Read the v11 boot log and fix the actual cause, rather than relying only on safe mode to contain it
+
+**2. Safe mode reverts to the previous firmware by itself**
+- [ ] If a recently installed version fails to start 3 times in a row, switch back to the previous image (still in the other OTA slot), even though the new one was confirmed — or at least offer **Revert to previous firmware** in safe mode. Closes the gap v11 fell through: rollback currently only protects an image until it's confirmed
+
+**3. Bluetooth as the only radio in normal use**
+- [ ] Keep the WiFi access point and WiFi update page only as a rescue mode inside safe mode
+- [ ] Remove the on-board dashboard and embedded Chart.js from normal operation (less code; ~100 mA less while awake; no WiFi/Bluetooth memory contention or radio sharing; no startup WiFi state machine)
+- [ ] If sleep clock drift turns out small, drop the home-WiFi clock check too (the phone sets the time every ride) — also takes the home WiFi password out of the firmware
+
+**4. Record more of what matters for cell health**
+- [ ] Add state of charge (EVMS Broadcast Status bytes 1–2, Ah remaining) to every row, so cells can be compared at similar charge levels
+- [ ] Decode the BMS modules' 4th packet (currently received but ignored), likely temperatures — needs ZEVA's BMS12 CAN protocol document — and log them, so winter vs summer doesn't look like degradation
+- [ ] Per-charge capacity estimate: each cell's voltage rise per Ah during a steady charge (a cell that's lost capacity rises faster) — the clearest "replace it" signal
+- [ ] `rebuildIndex()` in the upload script to recompute every session's figures from the stored CSVs when a figure's definition changes
+
+**5. Make firmware changes testable away from the bike**
+- [ ] Replay test mode: the logger feeds a recorded ride into itself as if from CAN (started from the page), to bench-test logging, sessions, sync and sleep without the bike
+- [ ] Off-board unit tests for the pure logic (logging rules, session boundaries, sync offsets) with PlatformIO's `native` environment
+- [ ] Commit the headless-browser test harnesses used for the page and Apps Script into `tests/`, so they can be re-run
+
+**6. Tidy the firmware**
+- [ ] Split `src/main.cpp` (~2,400 lines) into modules — `can`, `logging`, `sessions`, `ble`, `ota`, `power`, `safety` — with no behaviour change; pairs naturally with item 3
+- [ ] Generate `FW_VERSION` from git at build time so it can't be forgotten
+
+**7. Smaller items**
+- [ ] Protect the Apps Script upload URL with a secret token (Script Properties on the Google side, stored on the phone with the URL) — today anyone with the URL can write to the Drive folder
+- [ ] Measure Bluetooth file-download speed (never measured); consider a compact binary file format only if long rides sync slowly
+- [ ] Split `sessions-index.json` per year if it ever gets slow (about 1 MB after a few years)
+
+**Open questions**
+- [ ] Find ZEVA's BMS12 CAN protocol document (what packet 4 contains)
+- [ ] Confirm it's OK to lose the WiFi dashboard and WiFi updates in normal use (kept only as safe-mode rescue)
+
+Suggested order: recovery (with 1) → 2 + 3 as one release → bike tests → 4 → 5 and 6 alongside.
+
 ## Done
 Verified on the real board unless noted.
 
@@ -56,6 +96,5 @@ Verified on the real board unless noted.
 
 ## Ideas, not planned
 - Put the SN65HVD230 into standby during sleep (lift Rs pin 8, drive it from an RTC GPIO) to cut sleep draw from ~10–15 mA to ~1 mA; or just remove the module's power LED
-- Remove the WiFi access point and on-board dashboard once Bluetooth updates and syncing have proven themselves for a while (also drops the home-WiFi clock check)
 - Sliding-window Bluetooth firmware updates (~2× faster, about 1 minute)
 - Rows logged before the clock is set (after a power loss), with times filled in later
